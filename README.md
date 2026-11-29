@@ -278,19 +278,38 @@ control blocks; the CPU waits for nothing:
 2. The last pad word is paced by the SMI's DMA request, which only comes
    when the FIFO has drained, so this step ends just after the frame.
 3. SMI to read mode: the pins become inputs (pull-ups on) 3.4 µs after the
-   frame; 256 samples, 0.41 µs apart (105 µs), go to memory.
+   frame; 160 samples, 0.66 µs apart (106 µs), go to memory.
 4. SMI back to write mode and one idle word out, so the SMI drives the line
    high until the next frame.
 
-The next `apply` takes the samples and decodes them (`dshot_telem.c`).
+The next `apply` takes the window and decodes it. It copies the samples
+out of uncached memory in one go, keeps only where each motor's line
+changes (`dshot_bidir_collect_edges()`: words with no change are skipped
+whole, and at 16-bit width both samples of a word are compared at once and
+only the pins that changed are visited), and decodes from those
+(`dshot_telem_decode_timed()`, with the run lengths for every gap worked
+out once at init). The window has no more samples than the decoder needs
+(`DSHOT_REPLY_SAMPLES`), since reading them back costs the most. Frames are
+built from a template laid out at init: only the samples that carry the
+bits are filled in per frame (plain DShot too).
 
-| Measured (DShot300) | Pi 4 | Zero 2 W |
+| Measured (DShot300, 4 motors) | Pi 4 | Zero 2 W at 600 MHz |
 |---|---|---|
-| CPU time of a send | 3.4 µs | 6.6 µs |
-| Reading out and unpacking the samples | 15 µs | — |
+| `esc_proto_apply()`, plain DShot | — | 4.3 µs |
+| `esc_proto_apply()`, bidirectional, every motor answering | 4.2 µs | 13.5 µs |
+| `esc_proto_apply()`, bidirectional, motors spinning (fewer answers) | — | 9.3 µs |
+| of which: send (frame into DMA memory, chain started) | 2.0 µs | 3.0 µs |
+| of which: window to level changes (copy + scan) | — | 7.4 µs |
+| of which: decoding 4 replies | — | 3.1 µs |
 | Start of the chain to the frame on the wire | ~15 µs | ~15 µs |
 | Frame end to pins as inputs | 3.4 µs | 3.4 µs |
 | Reply start after the frame (Bluejay 0.21) | — | ~33 µs |
+
+A Zero 2 W whose kernel has no cpufreq driver stays at `arm_freq_min`
+(600 MHz) unless `force_turbo=1` is set; the figures above are at 600 MHz.
+
+`dshot_bidir_collect()` (one byte per sample and motor) is still there for
+looking at raw windows; it costs about twice as much.
 
 ### What the ESC sends
 

@@ -54,10 +54,9 @@ struct EscProtoCtx {
     unsigned            skipped;
     /* bidirectional */
     bool                bidir;
-    double              reply_sample_ns;
-    double              reply_bit_ns;
+    DshotTelemTiming    timing;
     EscTelemetry        telem[MAX_MOTORS];
-    uint8_t             level[MAX_MOTORS][DSHOT_REPLY_MAX];
+    DshotReplyEdges     edges;
 };
 
 static bool         s_dry_run = false;
@@ -69,13 +68,14 @@ static const uint16_t s_stop[MAX_MOTORS];
 /* Decode the replies to the frame before this one. */
 static void s_take_replies(EscProtoCtx *ctx)
 {
-    int n = dshot_bidir_collect(ctx->level);
-    if (n <= 0) return;
+    DshotReplyEdges *e = &ctx->edges;
+    if (dshot_bidir_collect_edges(e) <= 0) return;
     for (int m = 0; m < ctx->count; m++) {
         EscTelemetry *t = &ctx->telem[m];
         DshotTelem    r;
-        int rc = dshot_telem_decode_samples(ctx->level[m], n, ctx->reply_sample_ns,
-                                            ctx->reply_bit_ns, &r);
+        int rc = e->overflow[m] ? DSHOT_TELEM_BAD_LENGTH
+               : dshot_telem_decode_timed(&ctx->timing, e->first_level[m],
+                                          e->edge[m], e->n_edges[m], &r);
         t->age_frames++;
         if (rc == DSHOT_TELEM_NO_REPLY) { t->missing++; continue; }
         if (rc != DSHOT_TELEM_OK)       { t->bad++;     continue; }
@@ -166,9 +166,9 @@ EscProtoCtx *esc_proto_init(EscProto proto, const int *gpios, int count)
     if (s_bidir) {
         DshotInfo info;
         dshot_get_info(&info);
-        ctx->bidir           = true;
-        ctx->reply_sample_ns = info.reply_sample_ps / 1000.0;
-        ctx->reply_bit_ns    = dshot_telem_bit_ns(ctx->proto->kbit);
+        ctx->bidir = true;
+        dshot_telem_timing(&ctx->timing, info.reply_sample_ps / 1000.0,
+                           dshot_telem_bit_ns(ctx->proto->kbit));
         for (int i = 0; i < count; i++) {
             ctx->telem[i].temperature_c = -1;
             ctx->telem[i].voltage_cv    = -1;

@@ -158,6 +158,7 @@ static int      s_count       = 0;
 static int      s_gpios[DSHOT_MAX_MOTORS];
 static uint32_t s_pin_bit[DSHOT_MAX_MOTORS];   /* bit within one SMI sample */
 static uint32_t s_all_bits  = 0;
+static int8_t   s_motor_of_bit[32];                /* SMI sample bit -> motor */
 static uint32_t s_gpio_mask = 0;                   /* same pins as a bank0 mask */
 
 static DshotConfig s_cfg;
@@ -424,27 +425,48 @@ static uint16_t s_dshot_frame(uint16_t value)
     return (uint16_t)((packet << 4) | crc);
 }
 
+/* Every bit starts with s_seg_h samples that are the same for all frames
+ * (high; low when inverted) and ends with s_seg_l that are too (low; high
+ * when inverted). Only the s_seg_d samples in between carry the bit. Those
+ * constant samples are laid out once in s_template, and s_dslot lists where
+ * each bit's data samples go. */
+#define SEG_D_MAX 3
+static uint32_t s_template[MAX_WORDS];
+static uint16_t s_dslot_word[DSHOT_BITS][SEG_D_MAX];
+static uint8_t  s_dslot_shift[DSHOT_BITS][SEG_D_MAX];
+
+static void s_build_template(void)
+{
+    memset(s_template, 0, sizeof(s_template));
+    uint32_t head = s_cfg.bidir ? 0 : s_all_bits;
+    uint32_t tail = s_cfg.bidir ? s_all_bits : 0;
+    int si = 0;
+    for (int bi = 0; bi < DSHOT_BITS; bi++) {               /* MSB first */
+        for (int k = 0; k < s_seg_h; k++, si++)
+            s_template[si >> s_word_shift] |= head << s_shift[si & s_word_mask];
+        for (int k = 0; k < s_seg_d; k++, si++) {
+            s_dslot_word[bi][k]  = (uint16_t)(si >> s_word_shift);
+            s_dslot_shift[bi][k] = (uint8_t)s_shift[si & s_word_mask];
+        }
+        for (int k = 0; k < s_seg_l; k++, si++)
+            s_template[si >> s_word_shift] |= tail << s_shift[si & s_word_mask];
+    }
+}
+
 static void s_build_words(const uint16_t *frames, uint32_t *w)
 {
-    memset(w, 0, sizeof(uint32_t) * (size_t)s_info.frame_words);
+    memcpy(w, s_template, sizeof(uint32_t) * (size_t)s_info.frame_words);
 
-    int si = 0;
-    for (int b = DSHOT_BITS - 1; b >= 0; b--) {            /* MSB first */
+    for (int bi = 0; bi < DSHOT_BITS; bi++) {
+        int b = DSHOT_BITS - 1 - bi;
         uint32_t ones = 0;
         for (int m = 0; m < s_count; m++)
             if ((frames[m] >> b) & 1u) ones |= s_pin_bit[m];
-
-        for (int k = 0; k < s_seg_h; k++, si++)
-            w[si >> s_word_shift] |= s_all_bits << s_shift[si & s_word_mask];
-        for (int k = 0; k < s_seg_d; k++, si++)
-            w[si >> s_word_shift] |= ones << s_shift[si & s_word_mask];
-        si += s_seg_l;
-    }
-
-    /* Inverted DShot: the same waveform upside down, idling high. */
-    if (s_cfg.bidir) {
-        for (si = 0; si < s_info.frame_samples; si++)
-            w[si >> s_word_shift] ^= s_all_bits << s_shift[si & s_word_mask];
+        /* Inverted DShot carries the bit upside down: high where it is 0. */
+        uint32_t data = s_cfg.bidir ? (s_all_bits & ~ones) : ones;
+        if (!data) continue;
+        for (int k = 0; k < s_seg_d; k++)
+            w[s_dslot_word[bi][k]] |= data << s_dslot_shift[bi][k];
     }
 }
 
@@ -587,7 +609,8 @@ static void s_dma_build_chain(void)
 
 static int s_dma_send(const uint16_t *frames)
 {
-    if (s_dma_active()) {
+    uint32_t cs = s_dma_ch[REG(DMA_CS)];        /* one slow bus read for both checks */
+    if (cs & DMA_CS_ACTIVE) {
         if (s_now_ns() - s_last_start_ns <= s_stall_ns + s_read_stall_ns) {
             s_info.busy_skips++;
             return -2;
@@ -595,8 +618,7 @@ static int s_dma_send(const uint16_t *frames)
         /* A chain that never ends: stop it and start over. */
         s_info.stall_recover++;
         s_dma_reset();
-    }
-    if (s_dma_ch[REG(DMA_CS)] & DMA_CS_ERROR) {
+    } else if (cs & DMA_CS_ERROR) {
         s_info.dma_errors++;
         s_dma_reset();
     }
@@ -617,10 +639,13 @@ static int s_dma_send(const uint16_t *frames)
     return 0;
 }
 
-static int s_dma_collect(uint8_t level[][DSHOT_REPLY_MAX])
+/* Whether the last cycle's samples are ready: 1 ready (copied into rx),
+ * 0 nothing new, -2 still running. */
+static int s_dma_take(uint32_t *rx)
 {
     if (!s_reading) return 0;
-    if (s_dma_active()) {
+    uint32_t cs = s_dma_ch[REG(DMA_CS)];
+    if (cs & DMA_CS_ACTIVE) {
         if (s_now_ns() - s_last_start_ns <= s_stall_ns + s_read_stall_ns) return -2;
         s_info.stall_recover++;
         s_info.reply_dropped++;
@@ -628,15 +653,28 @@ static int s_dma_collect(uint8_t level[][DSHOT_REPLY_MAX])
         s_reading = false;
         return 0;
     }
-    if (s_dma_ch[REG(DMA_CS)] & DMA_CS_ERROR) s_info.dma_errors++;
+    if (cs & DMA_CS_ERROR) s_info.dma_errors++;
 
     /* Uncached memory: one wide copy is much cheaper than word reads. */
-    uint32_t rx[DSHOT_REPLY_MAX];
     memcpy(rx, (const void *)s_rxwords, (size_t)s_reply_words * 4);
+    s_reading = false;
+    s_info.collects++;
+    return 1;
+}
+
+static inline uint32_t s_sample_mask(void)
+{
+    return (s_info.width == 8) ? 0xFFu : (s_info.width == 16) ? 0xFFFFu : 0x3FFFFu;
+}
+
+static int s_dma_collect(uint8_t level[][DSHOT_REPLY_MAX])
+{
+    uint32_t rx[DSHOT_REPLY_MAX];
+    int rc = s_dma_take(rx);
+    if (rc <= 0) return rc;
 
     int spw = s_info.samples_per_word;
-    uint32_t sample_mask = (s_info.width == 8) ? 0xFFu :
-                           (s_info.width == 16) ? 0xFFFFu : 0x3FFFFu;
+    uint32_t sample_mask = s_sample_mask();
     for (int i = 0; i < s_reply_words; i++) {
         uint32_t w = rx[i];
         for (int k = 0; k < spw; k++) {
@@ -649,9 +687,96 @@ static int s_dma_collect(uint8_t level[][DSHOT_REPLY_MAX])
     /* The first sample of a read comes out low whatever the pad: drop it. */
     for (int m = 0; m < s_count; m++)
         level[m][0] = level[m][1];
-    s_reading = false;
-    s_info.collects++;
     return s_reply_words * spw;
+}
+
+/* The same window as level changes: one pass over the samples, and only
+ * the few that differ from the one before are looked at per motor. */
+static inline void s_add_edge(DshotReplyEdges *e, uint32_t changed, int idx)
+{
+    while (changed) {
+        int m = s_motor_of_bit[__builtin_ctz(changed)];
+        changed &= changed - 1;
+        if (e->n_edges[m] < DSHOT_REPLY_EDGES_MAX)
+            e->edge[m][e->n_edges[m]++] = (uint16_t)idx;
+        else
+            e->overflow[m] = true;
+    }
+}
+
+/* 16-bit width, two samples per word (pins up to GPIO 23): both samples of
+ * a word are compared at once, and only the pins that changed are visited. */
+static int s_collect_edges_16(const uint32_t *rx, DshotReplyEdges *e)
+{
+    const uint32_t all   = s_all_bits;
+    const uint32_t lanes = all | (all << 16);
+    uint32_t prev = rx[0] >> 16;               /* sample 1; sample 0 is not the line */
+    for (int m = 0; m < s_count; m++) {
+        e->first_level[m] = (prev & s_pin_bit[m]) ? 1 : 0;
+        e->n_edges[m]     = 0;
+        e->overflow[m]    = false;
+    }
+    for (int i = 1; i < s_reply_words; i++) {
+        uint32_t w = rx[i];
+        if (((w ^ (prev | (prev << 16))) & lanes) == 0) continue;
+        uint32_t s0 = w & 0xFFFFu, s1 = w >> 16;
+        uint32_t d0 = (s0 ^ prev) & all;
+        uint32_t d1 = (s1 ^ s0) & all;
+        prev = s1;
+        if (d0) s_add_edge(e, d0, 2 * i);
+        if (d1) s_add_edge(e, d1, 2 * i + 1);
+    }
+    e->n_samples = s_reply_words * 2;
+    return e->n_samples;
+}
+
+static int s_dma_collect_edges(DshotReplyEdges *e)
+{
+    uint32_t rx[DSHOT_REPLY_MAX];
+    int rc = s_dma_take(rx);
+    if (rc <= 0) return rc;
+    if (s_info.width == 16) return s_collect_edges_16(rx, e);
+
+    int      n    = s_reply_words * s_info.samples_per_word;
+    uint32_t mask = s_sample_mask();
+
+    /* sample 0 is not the line (see s_dma_collect): start at sample 1 */
+    uint32_t prev = (rx[1 >> s_word_shift] >> s_shift[1 & s_word_mask]) & mask;
+    for (int m = 0; m < s_count; m++) {
+        e->first_level[m] = (prev & s_pin_bit[m]) ? 1 : 0;
+        e->n_edges[m]     = 0;
+        e->overflow[m]    = false;
+    }
+    /* Most words hold the same level in every sample: compare the whole word
+     * against the last level copied into every lane and skip it. */
+    int      spw = s_info.samples_per_word;
+    uint32_t lanes = 0, steady = 0;
+    for (int k = 0; k < spw; k++) lanes |= s_all_bits << s_shift[k];
+    for (int k = 0; k < spw; k++) steady |= (prev & s_all_bits) << s_shift[k];
+
+    for (int i = 0; i < s_reply_words; i++) {
+        uint32_t w = rx[i];
+        if (i > 0 && ((w ^ steady) & lanes) == 0) continue;
+        for (int k = 0; k < spw; k++) {
+            int idx = i * spw + k;
+            if (idx < 2) continue;
+            uint32_t smp  = (w >> s_shift[k]) & mask;
+            uint32_t diff = (smp ^ prev) & s_all_bits;
+            prev = smp;
+            if (!diff) continue;
+            for (int m = 0; m < s_count; m++) {
+                if (!(diff & s_pin_bit[m])) continue;
+                if (e->n_edges[m] < DSHOT_REPLY_EDGES_MAX)
+                    e->edge[m][e->n_edges[m]++] = (uint16_t)idx;
+                else
+                    e->overflow[m] = true;
+            }
+        }
+        steady = 0;
+        for (int k = 0; k < spw; k++) steady |= (prev & s_all_bits) << s_shift[k];
+    }
+    e->n_samples = n;
+    return n;
 }
 
 /* Map the DMA registers and the uncached buffer, check the channel is idle,
@@ -793,6 +918,12 @@ int dshot_bidir_collect(uint8_t level[][DSHOT_REPLY_MAX])
 {
     if (!s_initialized || !s_dma_ch || !level) return -1;
     return s_dma_collect(level);
+}
+
+int dshot_bidir_collect_edges(DshotReplyEdges *edges)
+{
+    if (!s_initialized || !s_dma_ch || !edges) return -1;
+    return s_dma_collect_edges(edges);
 }
 
 /* =========================================================================
@@ -1035,7 +1166,13 @@ static int s_configure_reply(void)
 {
     double tc  = (double)s_info.clk_divi * 1e9 / (double)s_info.plld_hz;
     int    spw = s_info.samples_per_word;
-    int    samples = DSHOT_REPLY_MAX;
+    /* Every sample is read back out of uncached memory, which is most of
+     * the CPU time a cycle costs, so the window gets no more samples than
+     * the decoder needs. The environment can override it while tuning. */
+    int    samples = DSHOT_REPLY_SAMPLES;
+    const char *e  = getenv("DSHOT_REPLY_SAMPLES");
+    if (e) samples = atoi(e);
+    if (samples < 32) samples = 32;
     if (samples > DSHOT_REPLY_MAX) samples = DSHOT_REPLY_MAX;
     samples -= samples % spw;
 
@@ -1129,6 +1266,7 @@ int dshot_init(const int *gpios, int count, const DshotConfig *cfg)
     s_count     = count;
     s_all_bits  = 0;
     s_gpio_mask = 0;
+    memset(s_motor_of_bit, -1, sizeof(s_motor_of_bit));
     for (int i = 0; i < count; i++) {
         int g = gpios[i];
         if (g < DSHOT_GPIO_MIN || g > DSHOT_GPIO_MAX) {
@@ -1143,6 +1281,7 @@ int dshot_init(const int *gpios, int count, const DshotConfig *cfg)
         s_gpios[i]   = g;
         s_pin_bit[i] = 1u << (g - DSHOT_GPIO_MIN);
         s_all_bits  |= s_pin_bit[i];
+        s_motor_of_bit[g - DSHOT_GPIO_MIN] = (int8_t)i;
         s_gpio_mask |= 1u << g;
         if (g > gpio_max) gpio_max = g;
     }
@@ -1205,6 +1344,7 @@ int dshot_init(const int *gpios, int count, const DshotConfig *cfg)
                 s_info.frame_words, s_info.fifo_capacity);
         return s_fail();
     }
+    s_build_template();
 
     if (s_selftest() < 0) return s_fail();
     if (s_check_hold() < 0) return s_fail();

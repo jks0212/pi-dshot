@@ -115,6 +115,35 @@ int dshot_telem_decode_gcr(uint32_t gcr20, DshotTelem *out);
 int dshot_telem_decode_samples(const uint8_t *level, int n, double sample_ns,
                                double bit_ns, DshotTelem *out);
 
+#define DSHOT_TELEM_SAMPLES_MAX  1024   /* longest level[] decode_samples takes */
+
+/*
+ * The same from the level changes alone, which is what dshot.h
+ * dshot_bidir_collect_edges() gives and costs far less than walking every
+ * sample. first_level is the line before change[0]; change[] are the sample
+ * indices where it flips, in order.
+ */
+int dshot_telem_decode_edges(int first_level, const uint16_t *change, int n_change,
+                             double sample_ns, double bit_ns, DshotTelem *out);
+
+/*
+ * For decoding every frame: everything that depends only on the sample and
+ * bit times, worked out once (dshot_telem_timing), then
+ * dshot_telem_decode_timed() per reply. Same results as decode_edges, at
+ * about half the cost.
+ */
+#define DSHOT_TELEM_GUESSES  5     /* ESC clock guesses: nominal, +-3 %, +-5 % */
+#define DSHOT_TELEM_GAP_MAX  64    /* longest gap between edges, in samples, looked up */
+
+typedef struct {
+    int     span;                                          /* samples in 21 bits + 2 */
+    uint8_t len[DSHOT_TELEM_GUESSES][DSHOT_TELEM_GAP_MAX];  /* bits in a gap of d samples */
+} DshotTelemTiming;
+
+void dshot_telem_timing(DshotTelemTiming *t, double sample_ns, double bit_ns);
+int  dshot_telem_decode_timed(const DshotTelemTiming *t, int first_level,
+                              const uint16_t *change, int n_change, DshotTelem *out);
+
 /* Reply bit time for a command speed in kbit/s. */
 static inline double dshot_telem_bit_ns(int kbit)
 {

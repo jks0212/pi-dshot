@@ -110,17 +110,34 @@ int dshot_telem_decode_gcr(uint32_t gcr20, DshotTelem *out)
     return DSHOT_TELEM_OK;
 }
 
-/* Run lengths in bits from edge positions, with a given bit time. Returns
- * the 21-bit edge pattern, or 0 when the edges do not add up to a reply. */
-static uint32_t s_pattern(const int *edge, int n_edge, double sample_ns,
-                          double bit_ns)
+/* The ESC clock runs a few percent off, and over a 3-bit run that can round
+ * to the wrong length. The decoder tries the nominal bit time first, then a
+ * little slower and faster; GCR and CRC reject a wrong guess. */
+static const double s_clock_guess[DSHOT_TELEM_GUESSES] = { 1.0, 1.03, 0.97, 1.05, 0.95 };
+
+void dshot_telem_timing(DshotTelemTiming *t, double sample_ns, double bit_ns)
+{
+    t->span = (int)((DSHOT_TELEM_BITS + 2.0) * bit_ns / sample_ns + 0.5);
+    for (int g = 0; g < DSHOT_TELEM_GUESSES; g++) {
+        double bits_per_sample = sample_ns / (bit_ns * s_clock_guess[g]);
+        for (int d = 0; d < DSHOT_TELEM_GAP_MAX; d++) {
+            int len = (int)(d * bits_per_sample + 0.5);
+            if (len < 1)  len = 1;
+            if (len > 31) len = 31;
+            t->len[g][d] = (uint8_t)len;
+        }
+    }
+}
+
+/* Run lengths in bits from edge positions, looked up per gap. Returns the
+ * 21-bit edge pattern, or 0 when the edges do not add up to a reply. */
+static uint32_t s_pattern(const uint16_t *edge, int n_edge, const uint8_t *len_of_gap)
 {
     uint32_t v    = 0;
     int      bits = 0;
     for (int k = 1; k < n_edge; k++) {
-        double len_bits = (edge[k] - edge[k - 1]) * sample_ns / bit_ns;
-        int    len      = (int)(len_bits + 0.5);
-        if (len < 1) len = 1;
+        int gap = edge[k] - edge[k - 1];
+        int len = (gap < DSHOT_TELEM_GAP_MAX) ? len_of_gap[gap] : 31;
         bits += len;
         if (bits > DSHOT_TELEM_BITS) return 0;
         v = (v << len) | (1u << (len - 1));
@@ -135,46 +152,52 @@ static uint32_t s_pattern(const int *edge, int n_edge, double sample_ns,
     return v;
 }
 
-#define MAX_EDGES  (DSHOT_TELEM_BITS + 2)
+int dshot_telem_decode_timed(const DshotTelemTiming *t, int first_level,
+                             const uint16_t *change, int n_change, DshotTelem *out)
+{
+    if (!t || !change) return DSHOT_TELEM_NO_REPLY;
+
+    /* The reply starts at the first falling edge: change[0] if the line
+     * started high, change[1] if it started low. */
+    int k0 = first_level ? 0 : 1;
+    if (k0 >= n_change) return DSHOT_TELEM_NO_REPLY;
+
+    /* Edges inside one reply: 21 bits and the edge back to idle, with room
+     * for an ESC clock a few percent slow. */
+    int end = change[k0] + t->span;
+    int k1  = k0;
+    while (k1 < n_change && change[k1] < end) k1++;
+    int n_edge = k1 - k0;
+    if (n_edge < 2 || n_edge > DSHOT_TELEM_BITS + 2) return DSHOT_TELEM_BAD_LENGTH;
+
+    int rc = DSHOT_TELEM_BAD_LENGTH;
+    for (int g = 0; g < DSHOT_TELEM_GUESSES; g++) {
+        uint32_t v = s_pattern(&change[k0], n_edge, t->len[g]);
+        if (!v) { rc = DSHOT_TELEM_BAD_LENGTH; continue; }
+        rc = dshot_telem_decode_gcr(v & 0xFFFFFu, out);
+        if (rc == DSHOT_TELEM_OK) return rc;
+    }
+    return rc;
+}
+
+int dshot_telem_decode_edges(int first_level, const uint16_t *change, int n_change,
+                             double sample_ns, double bit_ns, DshotTelem *out)
+{
+    if (sample_ns <= 0 || bit_ns <= 0) return DSHOT_TELEM_NO_REPLY;
+    DshotTelemTiming t;
+    dshot_telem_timing(&t, sample_ns, bit_ns);
+    return dshot_telem_decode_timed(&t, first_level, change, n_change, out);
+}
 
 int dshot_telem_decode_samples(const uint8_t *level, int n, double sample_ns,
                                double bit_ns, DshotTelem *out)
 {
-    if (!level || n < 2 || sample_ns <= 0 || bit_ns <= 0)
-        return DSHOT_TELEM_NO_REPLY;
+    if (!level || n < 2 || n > DSHOT_TELEM_SAMPLES_MAX) return DSHOT_TELEM_NO_REPLY;
 
-    int i0 = -1;
-    for (int i = 1; i < n; i++) {
-        if (level[i - 1] && !level[i]) { i0 = i; break; }
-    }
-    if (i0 < 0) return DSHOT_TELEM_NO_REPLY;
-
-    /* Edges inside one reply: 21 bits and the edge back to idle, with room
-     * for an ESC clock a few percent slow. */
-    int edge[MAX_EDGES];
-    int n_edge = 0;
-    edge[n_edge++] = i0;
-    int end = i0 + (int)((DSHOT_TELEM_BITS + 2.0) * bit_ns / sample_ns + 0.5);
-    if (end > n) end = n;
-    for (int i = i0 + 1; i < end; i++) {
-        if (level[i] != level[i - 1]) {
-            if (n_edge == MAX_EDGES) return DSHOT_TELEM_BAD_LENGTH;
-            edge[n_edge++] = i;
-        }
-    }
-    if (n_edge < 2) return DSHOT_TELEM_BAD_LENGTH;
-
-    /* The ESC clock runs a few percent off, and over a 3-bit run that can
-     * round to the wrong length. Try the nominal bit time first, then a
-     * little slower and faster; GCR and CRC reject a wrong guess. */
-    static const double scale[] = { 1.0, 1.03, 0.97, 1.05, 0.95 };
-    int rc = DSHOT_TELEM_BAD_LENGTH;
-    for (unsigned s = 0; s < sizeof(scale) / sizeof(scale[0]); s++) {
-        uint32_t v = s_pattern(edge, n_edge, sample_ns, bit_ns * scale[s]);
-        if (!v) { rc = DSHOT_TELEM_BAD_LENGTH; continue; }
-        uint32_t gcr = v & 0xFFFFFu;
-        rc = dshot_telem_decode_gcr(gcr, out);
-        if (rc == DSHOT_TELEM_OK) return rc;
-    }
-    return rc;
+    uint16_t change[DSHOT_TELEM_SAMPLES_MAX];
+    int      n_change = 0;
+    for (int i = 1; i < n; i++)
+        if (level[i] != level[i - 1]) change[n_change++] = (uint16_t)i;
+    return dshot_telem_decode_edges(level[0] ? 1 : 0, change, n_change,
+                                    sample_ns, bit_ns, out);
 }

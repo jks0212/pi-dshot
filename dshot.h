@@ -93,7 +93,7 @@ typedef struct {
      * waits on the CPU. dshot_bidir_collect() hands over the samples. */
     bool bidir;
     /* Bidirectional only. Time between reply samples; 0 spreads
-     * DSHOT_REPLY_MAX samples over DSHOT_REPLY_WINDOW_NS. */
+     * DSHOT_REPLY_SAMPLES samples over DSHOT_REPLY_WINDOW_NS. */
     int  reply_sample_ns;
     /* Bidirectional only. Legacy DMA channel 1-14; 0 = DSHOT_BIDIR_DMA_CHANNEL.
      * Init refuses a channel that is already running. */
@@ -112,7 +112,18 @@ typedef struct {
 /* How long after the end of a frame the replies are sampled: the ESC waits
  * about 30 us, then sends 21 bits (56 us at DShot300). */
 #define DSHOT_REPLY_WINDOW_NS  105000
-#define DSHOT_REPLY_MAX        256      /* samples per motor per reply */
+#define DSHOT_REPLY_SAMPLES    160      /* samples per window: 0.66 us apart, 4 per reply bit */
+#define DSHOT_REPLY_MAX        256      /* most samples a window can have */
+#define DSHOT_REPLY_EDGES_MAX  40       /* level changes kept per motor (a reply has up to 22) */
+
+/* A reply window as level changes rather than samples. */
+typedef struct {
+    int      n_samples;                       /* samples in the window */
+    uint8_t  first_level[DSHOT_MAX_MOTORS];   /* line level at the start */
+    uint8_t  n_edges[DSHOT_MAX_MOTORS];
+    bool     overflow[DSHOT_MAX_MOTORS];      /* more changes than DSHOT_REPLY_EDGES_MAX */
+    uint16_t edge[DSHOT_MAX_MOTORS][DSHOT_REPLY_EDGES_MAX];   /* sample index of each change */
+} DshotReplyEdges;
 
 typedef struct {
     /* fixed at init */
@@ -194,6 +205,11 @@ uint32_t dshot_read_pins(void);
  * A dshot_send() before collect overwrites the window (reply_dropped).
  */
 int  dshot_bidir_collect(uint8_t level[][DSHOT_REPLY_MAX]);
+
+/* The same window, as each motor's level changes. Much cheaper than the
+ * samples: it is what the ESC layer uses every frame. Decode with
+ * dshot_telem_decode_edges(). Same return values. */
+int  dshot_bidir_collect_edges(DshotReplyEdges *edges);
 
 void dshot_get_info(DshotInfo *info);
 
