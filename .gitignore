@@ -1,3 +1,5 @@
 dshot_test
 quad_example
 *.o
+dshot_telem_test
+dshot_bidir_bench

@@ -32,6 +32,7 @@
 #include <unistd.h>
 #include <dirent.h>
 #include <sys/mman.h>
+#include <sys/ioctl.h>
 #include "dshot.h"
 
 /* =========================================================================
@@ -48,9 +49,49 @@
 #define OFS_CLOCK           0x101000u
 #define OFS_GPIO            0x200000u
 #define OFS_SMI             0x600000u
+#define OFS_DMA             0x007000u
+#define BUS_PERIPH          0x7E000000u   /* peripherals as the DMA engine sees them */
+#define BUS_SDRAM_UNCACHED  0xC0000000u   /* SDRAM through the uncached alias */
+
+/* Legacy DMA channel registers (channel n at OFS_DMA + n * 0x100). */
+#define DMA_CS          0x00
+#define DMA_CONBLK_AD   0x04
+#define DMA_DEBUG       0x20
+#define DMA_ENABLE      0xFF0       /* from OFS_DMA: one enable bit per channel */
+#define DMA_CS_ACTIVE   (1u << 0)
+#define DMA_CS_END      (1u << 1)
+#define DMA_CS_ERROR    (1u << 8)
+#define DMA_CS_PRIO(x)  ((uint32_t)(x) << 16)
+#define DMA_CS_PANIC(x) ((uint32_t)(x) << 20)
+#define DMA_CS_WAIT_WR  (1u << 28)
+#define DMA_CS_ABORT    (1u << 30)
+#define DMA_CS_RESET    (1u << 31)
+#define DMA_TI_WAIT_RESP  (1u << 3)
+#define DMA_TI_DEST_INC   (1u << 4)
+#define DMA_TI_DEST_DREQ  (1u << 6)
+#define DMA_TI_SRC_INC    (1u << 8)
+#define DMA_TI_SRC_DREQ   (1u << 10)
+#define DMA_TI_PERMAP(x)  ((uint32_t)(x) << 16)
+#define DMA_TI_NO_WIDE    (1u << 26)
+#define DREQ_SMI          4
+#define DMA_CH_MAX        14
+
+/* SMI_DMC: DMA requests and their FIFO thresholds. */
+#define SMI_DMC_DMAEN         (1u << 28)
+#define SMI_DMC_PANICR_SHIFT  18
+#define SMI_DMC_PANICW_SHIFT  12
+#define SMI_DMC_REQR_SHIFT    6
+
+#define DMABUF_DEV            DSHOT_DMABUF_DEV
+#define DMABUF_SIZE           DSHOT_DMABUF_SIZE
+#define DMABUF_IOCTL_PHYS     _IOR(0xF0, 1, uint32_t)
 
 #define GPCLR0              0x28
 #define GPLEV0              0x34
+#define GPPUD               0x94    /* BCM2835-2837 pull control */
+#define GPPUDCLK0           0x98
+#define GPIO_PUP_PDN0       0xE4    /* BCM2711: 2 bits per pin, 01 = up */
+#define GPPUD_UP            2u
 #define GPIO_FSEL_OUTPUT    1u
 #define GPIO_FSEL_ALT1      5u      /* SMI on GPIO 0-25 */
 
@@ -76,6 +117,7 @@
 #define SMI_CS_PXLDAT   (1u << 14)  /* pack several transfers into one FIFO word */
 #define SMI_CS_AFERR    (1u << 25)  /* FIFO read empty / written full; write 1 to clear */
 #define SMI_CS_TXD      (1u << 28)  /* FIFO asks for more */
+#define SMI_CS_RXD      (1u << 29)  /* FIFO holds read data */
 #define SMI_CS_TXE      (1u << 30)  /* FIFO empty */
 #define SMI_CS_ERRORS   (SMI_CS_AFERR | SMI_CS_SETERR)
 
@@ -126,8 +168,38 @@ static volatile uint32_t *s_smi  = NULL;
 static volatile uint32_t *s_cm   = NULL;
 static uint32_t  s_width_code = 0;
 static uint32_t  s_cs_base = 0;        /* ENABLE | WRITE (| PXLDAT) */
+static uint32_t  s_cs_read = 0;        /* ENABLE (| PXLDAT): pins are inputs */
 static int64_t   s_last_start_ns = 0;
 static int64_t   s_stall_ns = 0;       /* busy this long after a start = stalled */
+
+/* Bidirectional: whether a reply window is waiting to be collected. */
+static bool      s_reading = false;
+static int64_t   s_read_stall_ns = 0;
+
+/* Bidirectional: one chain of DMA control blocks per frame, in uncached
+ * memory. */
+typedef struct {
+    uint32_t ti, src, dst, len, stride, next, pad[2];
+} DmaCb;
+
+enum {
+    RV_W_DISABLE, RV_W_LEN, RV_W_ENABLE, RV_W_START,
+    RV_R_DISABLE, RV_R_LEN, RV_R_ENABLE, RV_R_START,
+    RV_IDLE_LEN,
+    RV_COUNT
+};
+
+static volatile uint32_t *s_dma     = NULL;     /* the 4 KB holding all channels */
+static volatile uint32_t *s_dma_ch  = NULL;     /* our channel */
+static uint8_t           *s_dmabuf  = NULL;     /* whole /dev/dma_buffer mapping */
+static uint32_t           s_dmabuf_bus = 0;     /* bus address of s_dmabuf */
+static volatile DmaCb    *s_cb      = NULL;
+static volatile uint32_t *s_regval  = NULL;
+static volatile uint32_t *s_txwords = NULL;     /* frame + pad words */
+static volatile uint32_t *s_rxwords = NULL;     /* reply samples */
+static int                s_dma_reqw = 2;
+static int       s_reply_len_units = 0;
+static int       s_reply_words = 0;
 
 /* One DShot bit as SMI samples: s_seg_h high, s_seg_d carrying the bit, the
  * rest low. */
@@ -137,6 +209,7 @@ static int s_word_shift, s_word_mask;
 static int s_shift[4];
 
 static const uint32_t s_zero_words[MAX_WORDS];
+static uint32_t       s_idle_words[MAX_WORDS];   /* the line at rest: low, or high when bidir */
 
 static inline uint32_t s_rd(int off)             { return s_smi[REG(off)]; }
 static inline void     s_wr(int off, uint32_t v) { s_smi[REG(off)] = v; }
@@ -229,6 +302,27 @@ static void s_pins_plain_low(void)
     s_gpio[REG(GPCLR0)] = s_gpio_mask;
     for (int i = 0; i < s_count; i++)
         s_gpio_fsel(s_gpios[i], GPIO_FSEL_OUTPUT);
+}
+
+/* Pull-ups hold the line high while the SMI listens for a reply. */
+static void s_pins_pull_up(void)
+{
+    if (s_cfg.dry_run) return;
+    if (s_info.periph_base == BASE_BCM2711) {
+        for (int i = 0; i < s_count; i++) {
+            int      g     = s_gpios[i];
+            int      r     = REG(GPIO_PUP_PDN0) + g / 16;
+            int      shift = (g % 16) * 2;
+            s_gpio[r] = (s_gpio[r] & ~(3u << shift)) | (1u << shift);
+        }
+    } else {
+        s_gpio[REG(GPPUD)] = GPPUD_UP;
+        s_busy_wait_ns(5000);
+        s_gpio[REG(GPPUDCLK0)] = s_gpio_mask;
+        s_busy_wait_ns(5000);
+        s_gpio[REG(GPPUD)] = 0;
+        s_gpio[REG(GPPUDCLK0)] = 0;
+    }
 }
 
 /* =========================================================================
@@ -326,6 +420,7 @@ static uint16_t s_dshot_frame(uint16_t value)
 {
     uint16_t packet = (uint16_t)((value & 0x7FF) << 1);   /* telem=0 */
     uint16_t crc    = (uint16_t)((packet ^ (packet >> 4) ^ (packet >> 8)) & 0x0F);
+    if (s_cfg.bidir) crc ^= 0x0F;        /* inverted CRC asks for a reply */
     return (uint16_t)((packet << 4) | crc);
 }
 
@@ -344,6 +439,12 @@ static void s_build_words(const uint16_t *frames, uint32_t *w)
         for (int k = 0; k < s_seg_d; k++, si++)
             w[si >> s_word_shift] |= ones << s_shift[si & s_word_mask];
         si += s_seg_l;
+    }
+
+    /* Inverted DShot: the same waveform upside down, idling high. */
+    if (s_cfg.bidir) {
+        for (si = 0; si < s_info.frame_samples; si++)
+            w[si >> s_word_shift] ^= s_all_bits << s_shift[si & s_word_mask];
     }
 }
 
@@ -382,23 +483,272 @@ static void s_set_len(int transfers)
     s_wr(SMI_CS, s_cs_base | SMI_CS_CLEAR | SMI_CS_ERRORS);
 }
 
-/* Abort whatever the SMI is stuck in and leave the pins low. */
+/* Abort whatever the SMI is stuck in and leave the pins at rest. */
 static void s_recover(void)
 {
     s_set_len(s_info.len_units);
-    /* The aborted frame may have stopped on a high sample. */
-    s_load_and_start(s_zero_words);
+    /* The aborted frame may have stopped mid-bit. */
+    s_load_and_start(s_idle_words);
+}
+
+/* =========================================================================
+ * Bidirectional: the DMA chain
+ *
+ * One chain of control blocks per frame:
+ *   1-3  write mode: disable, frame length, enable and clear the FIFO
+ *   4    the frame and all but one idle pad word into the FIFO (no pacing)
+ *   5    START
+ *   6    the last pad word, paced by the SMI: the request only comes once
+ *        the FIFO has drained below REQW words, so this block ends after
+ *        the frame has gone out and only idle pad words are left
+ *   7-10 read mode: disable (aborts the rest of the pad, the pins become
+ *        inputs), reply length, enable and clear, START
+ *   11   reply samples from the FIFO into memory, paced by the SMI
+ * The pad words hold the line high, so cutting them short is harmless.
+ * ========================================================================= */
+static inline uint32_t s_bus(const volatile void *p)
+{
+    return s_dmabuf_bus + (uint32_t)((const uint8_t *)p - s_dmabuf);
+}
+
+static inline bool s_dma_active(void)
+{
+    return (s_dma_ch[REG(DMA_CS)] & DMA_CS_ACTIVE) != 0;
+}
+
+static void s_dma_reset(void)
+{
+    if (!s_dma_ch) return;
+    s_dma_ch[REG(DMA_CS)] = DMA_CS_ABORT;
+    s_busy_wait_ns(2000);
+    s_dma_ch[REG(DMA_CS)] = DMA_CS_RESET;
+    s_busy_wait_ns(2000);
+}
+
+static void s_cb_set(int i, uint32_t ti, uint32_t src, uint32_t dst, uint32_t len)
+{
+    volatile DmaCb *cb = &s_cb[i];
+    cb->ti     = ti;
+    cb->src    = src;
+    cb->dst    = dst;
+    cb->len    = len;
+    cb->stride = 0;
+    cb->next   = 0;
+    cb->pad[0] = cb->pad[1] = 0;
+    if (i > 0) s_cb[i - 1].next = s_bus(cb);
+}
+
+static uint32_t s_len_units(int samples)
+{
+    int bytes = (s_info.width == 8) ? 1 : (s_info.width == 16) ? 2 : 4;
+    return (uint32_t)((s_info.len_units == s_info.frame_samples) ? samples : samples * bytes);
+}
+
+static void s_dma_build_chain(void)
+{
+    const uint32_t smi = BUS_PERIPH + OFS_SMI;
+    const uint32_t reg = DMA_TI_WAIT_RESP | DMA_TI_NO_WIDE;
+    int tx_words = s_info.frame_words + s_info.pad_words;
+
+    s_regval[RV_W_DISABLE] = s_cs_base & ~SMI_CS_ENABLE;
+    s_regval[RV_W_LEN]     = s_len_units(tx_words * s_info.samples_per_word);
+    s_regval[RV_W_ENABLE]  = s_cs_base | SMI_CS_CLEAR | SMI_CS_ERRORS;
+    s_regval[RV_W_START]   = s_cs_base | SMI_CS_START;
+    s_regval[RV_R_DISABLE] = s_cs_read & ~SMI_CS_ENABLE;
+    s_regval[RV_R_LEN]     = (uint32_t)s_reply_len_units;
+    s_regval[RV_R_ENABLE]  = s_cs_read | SMI_CS_CLEAR | SMI_CS_ERRORS;
+    s_regval[RV_R_START]   = s_cs_read | SMI_CS_START;
+    s_regval[RV_IDLE_LEN]  = s_len_units(s_info.samples_per_word);
+
+    int i = 0;
+    s_cb_set(i++, reg, s_bus(&s_regval[RV_W_DISABLE]), smi + SMI_CS, 4);
+    s_cb_set(i++, reg, s_bus(&s_regval[RV_W_LEN]),     smi + SMI_L,  4);
+    s_cb_set(i++, reg, s_bus(&s_regval[RV_W_ENABLE]),  smi + SMI_CS, 4);
+    s_cb_set(i++, reg | DMA_TI_SRC_INC, s_bus(s_txwords), smi + SMI_D,
+             (uint32_t)(tx_words - 1) * 4);
+    s_cb_set(i++, reg, s_bus(&s_regval[RV_W_START]),   smi + SMI_CS, 4);
+    s_cb_set(i++, reg | DMA_TI_DEST_DREQ | DMA_TI_PERMAP(DREQ_SMI),
+             s_bus(&s_txwords[tx_words - 1]), smi + SMI_D, 4);
+    s_cb_set(i++, reg, s_bus(&s_regval[RV_R_DISABLE]), smi + SMI_CS, 4);
+    s_cb_set(i++, reg, s_bus(&s_regval[RV_R_LEN]),     smi + SMI_L,  4);
+    s_cb_set(i++, reg, s_bus(&s_regval[RV_R_ENABLE]),  smi + SMI_CS, 4);
+    s_cb_set(i++, reg, s_bus(&s_regval[RV_R_START]),   smi + SMI_CS, 4);
+    s_cb_set(i++, reg | DMA_TI_DEST_INC | DMA_TI_SRC_DREQ | DMA_TI_PERMAP(DREQ_SMI),
+             smi + SMI_D, s_bus(s_rxwords), (uint32_t)s_reply_words * 4);
+    /* Back to write mode, and send one idle word so that the SMI holds the
+     * line high until the next frame. Turned back to write without one, the
+     * outputs came up low now and then (2026-11-30, Pi 4). */
+    s_cb_set(i++, reg, s_bus(&s_regval[RV_W_DISABLE]), smi + SMI_CS, 4);
+    s_cb_set(i++, reg, s_bus(&s_regval[RV_IDLE_LEN]),  smi + SMI_L,  4);
+    s_cb_set(i++, reg, s_bus(&s_regval[RV_W_ENABLE]),  smi + SMI_CS, 4);
+    s_cb_set(i++, reg, s_bus(&s_txwords[tx_words - 1]), smi + SMI_D, 4);
+    s_cb_set(i++, reg, s_bus(&s_regval[RV_W_START]),   smi + SMI_CS, 4);
+}
+
+static int s_dma_send(const uint16_t *frames)
+{
+    if (s_dma_active()) {
+        if (s_now_ns() - s_last_start_ns <= s_stall_ns + s_read_stall_ns) {
+            s_info.busy_skips++;
+            return -2;
+        }
+        /* A chain that never ends: stop it and start over. */
+        s_info.stall_recover++;
+        s_dma_reset();
+    }
+    if (s_dma_ch[REG(DMA_CS)] & DMA_CS_ERROR) {
+        s_info.dma_errors++;
+        s_dma_reset();
+    }
+    if (s_reading) s_info.reply_dropped++;
+
+    uint32_t w[MAX_WORDS];
+    s_build_words(frames, w);
+    for (int i = 0; i < s_info.frame_words; i++)
+        s_txwords[i] = w[i];
+
+    s_dma_ch[REG(DMA_CS)]       = DMA_CS_END;            /* clear the last END */
+    s_dma_ch[REG(DMA_CONBLK_AD)] = s_bus(&s_cb[0]);
+    s_dma_ch[REG(DMA_CS)]       = DMA_CS_ACTIVE | DMA_CS_PRIO(8) |
+                                  DMA_CS_PANIC(15) | DMA_CS_WAIT_WR;
+    s_last_start_ns = s_now_ns();
+    s_reading = true;
+    s_info.sends++;
+    return 0;
+}
+
+static int s_dma_collect(uint8_t level[][DSHOT_REPLY_MAX])
+{
+    if (!s_reading) return 0;
+    if (s_dma_active()) {
+        if (s_now_ns() - s_last_start_ns <= s_stall_ns + s_read_stall_ns) return -2;
+        s_info.stall_recover++;
+        s_info.reply_dropped++;
+        s_dma_reset();
+        s_reading = false;
+        return 0;
+    }
+    if (s_dma_ch[REG(DMA_CS)] & DMA_CS_ERROR) s_info.dma_errors++;
+
+    /* Uncached memory: one wide copy is much cheaper than word reads. */
+    uint32_t rx[DSHOT_REPLY_MAX];
+    memcpy(rx, (const void *)s_rxwords, (size_t)s_reply_words * 4);
+
+    int spw = s_info.samples_per_word;
+    uint32_t sample_mask = (s_info.width == 8) ? 0xFFu :
+                           (s_info.width == 16) ? 0xFFFFu : 0x3FFFFu;
+    for (int i = 0; i < s_reply_words; i++) {
+        uint32_t w = rx[i];
+        for (int k = 0; k < spw; k++) {
+            uint32_t smp = (w >> s_shift[k]) & sample_mask;
+            int      idx = i * spw + k;
+            for (int m = 0; m < s_count; m++)
+                level[m][idx] = (smp & s_pin_bit[m]) ? 1 : 0;
+        }
+    }
+    /* The first sample of a read comes out low whatever the pad: drop it. */
+    for (int m = 0; m < s_count; m++)
+        level[m][0] = level[m][1];
+    s_reading = false;
+    s_info.collects++;
+    return s_reply_words * spw;
+}
+
+/* Map the DMA registers and the uncached buffer, check the channel is idle,
+ * and set the SMI to raise DMA requests. */
+static int s_dma_setup(void)
+{
+    int ch = s_cfg.dma_channel ? s_cfg.dma_channel : DSHOT_BIDIR_DMA_CHANNEL;
+    if (ch < 1 || ch > DMA_CH_MAX) {
+        fprintf(stderr, "dshot: DMA channel must be 1-%d, got %d\n", DMA_CH_MAX, ch);
+        return -1;
+    }
+
+    int fd = open("/dev/mem", O_RDWR | O_SYNC);
+    if (fd < 0) { perror("dshot: open(/dev/mem)"); return -1; }
+    s_dma = s_map(fd, s_info.periph_base + OFS_DMA);
+    close(fd);
+    if (!s_dma) { fprintf(stderr, "dshot: mmap of the DMA registers failed\n"); return -1; }
+    s_dma_ch = s_dma + REG(ch * 0x100);
+
+    uint32_t cs = s_dma_ch[REG(DMA_CS)];
+    if ((cs & DMA_CS_ACTIVE) || s_dma_ch[REG(DMA_CONBLK_AD)] != 0) {
+        fprintf(stderr, "dshot: DMA channel %d is in use (CS=0x%08X CONBLK=0x%08X)\n",
+                ch, (unsigned)cs, (unsigned)s_dma_ch[REG(DMA_CONBLK_AD)]);
+        return -1;
+    }
+
+    fd = open(DMABUF_DEV, O_RDWR | O_SYNC);
+    if (fd < 0) { perror("dshot: open(" DMABUF_DEV ")"); return -1; }
+    void *p = mmap(NULL, DMABUF_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    uint64_t phys = 0;
+    int rc = (p == MAP_FAILED) ? -1 : ioctl(fd, DMABUF_IOCTL_PHYS, &phys);
+    close(fd);
+    if (p == MAP_FAILED || rc < 0) {
+        perror("dshot: " DMABUF_DEV);
+        if (p != MAP_FAILED) munmap(p, DMABUF_SIZE);
+        return -1;
+    }
+    if (phys + DMABUF_SIZE > 0x40000000ull) {
+        fprintf(stderr, "dshot: DMA buffer at 0x%llx is above 1 GB\n", (unsigned long long)phys);
+        munmap(p, DMABUF_SIZE);
+        return -1;
+    }
+    s_dmabuf     = (uint8_t *)p;
+    s_dmabuf_bus = BUS_SDRAM_UNCACHED | (uint32_t)phys;
+
+    uint8_t *base = s_dmabuf + DMABUF_SIZE - DSHOT_DMA_BUF_BYTES;
+    memset(base, 0, DSHOT_DMA_BUF_BYTES);
+    s_cb      = (volatile DmaCb *)base;                       /* 32-byte aligned */
+    s_regval  = (volatile uint32_t *)(base + 0x400);
+    s_txwords = (volatile uint32_t *)(base + 0x800);
+    s_rxwords = (volatile uint32_t *)(base + 0x1000);
+
+    /* idle pad after the frame */
+    for (int i = 0; i < s_info.pad_words; i++)
+        s_txwords[s_info.frame_words + i] = s_idle_words[0];
+
+    s_dma[REG(DMA_ENABLE)] |= 1u << ch;
+    s_dma_reset();
+    s_dma_build_chain();
+
+    uint32_t dmc = SMI_DMC_DMAEN |
+                   (1u << SMI_DMC_PANICR_SHIFT) | (1u << SMI_DMC_REQR_SHIFT) |
+                   ((uint32_t)s_dma_reqw << SMI_DMC_PANICW_SHIFT) |
+                   (uint32_t)s_dma_reqw;
+    s_wr(SMI_CS, s_cs_base & ~SMI_CS_ENABLE);
+    s_wr(SMI_DMC, dmc);
+    s_wr(SMI_CS, s_cs_base | SMI_CS_CLEAR | SMI_CS_ERRORS);
+    s_info.dma_channel = ch;
+    return 0;
+}
+
+static void s_dma_teardown(void)
+{
+    if (s_dma_ch) {
+        int64_t t0 = s_now_ns();
+        while (s_dma_active() && s_now_ns() - t0 < 2000000LL)
+            ;
+        s_dma_reset();
+        s_dma_ch[REG(DMA_CONBLK_AD)] = 0;
+    }
+    if (s_smi) s_wr(SMI_DMC, 0);
+    if (s_dma)    { munmap((void *)s_dma, MAP_SIZE); s_dma = NULL; }
+    if (s_dmabuf) { munmap(s_dmabuf, DMABUF_SIZE); s_dmabuf = NULL; }
+    s_dma_ch = NULL;
 }
 
 bool dshot_busy(void)
 {
     if (!s_initialized) return false;
+    if (s_dma_ch) return s_dma_active();
     return s_smi_busy(s_rd(SMI_CS));
 }
 
 int dshot_send_raw(const uint16_t *frames)
 {
     if (!s_initialized || !frames) return -1;
+    if (s_dma_ch) return s_dma_send(frames);
 
     uint32_t cs = s_rd(SMI_CS);
     if (s_smi_busy(cs)) {
@@ -437,6 +787,12 @@ int dshot_send(const uint16_t *values)
 uint32_t dshot_read_pins(void)
 {
     return s_gpio ? s_gpio[REG(GPLEV0)] : 0;
+}
+
+int dshot_bidir_collect(uint8_t level[][DSHOT_REPLY_MAX])
+{
+    if (!s_initialized || !s_dma_ch || !level) return -1;
+    return s_dma_collect(level);
 }
 
 /* =========================================================================
@@ -672,8 +1028,60 @@ static int s_configure(int spb)
     return (s_info.frame_words > s_info.fifo_capacity) ? 1 : 0;
 }
 
+/* Read timing for the reply window, on the clock the frames already use.
+ * The DMA chain drains the FIFO as it fills, so the window is not limited by
+ * the FIFO depth. */
+static int s_configure_reply(void)
+{
+    double tc  = (double)s_info.clk_divi * 1e9 / (double)s_info.plld_hz;
+    int    spw = s_info.samples_per_word;
+    int    samples = DSHOT_REPLY_MAX;
+    if (samples > DSHOT_REPLY_MAX) samples = DSHOT_REPLY_MAX;
+    samples -= samples % spw;
+
+    double want = (s_cfg.reply_sample_ns > 0) ? (double)s_cfg.reply_sample_ns
+                                              : (double)DSHOT_REPLY_WINDOW_NS / samples;
+    int n = (s_cfg.reply_sample_ns > 0) ? (int)(want / tc + 0.5) : (int)(want / tc + 0.999);
+    if (n < 3) n = 3;
+    if (n > SMI_CYCLE_MAX) n = SMI_CYCLE_MAX;
+
+    int setup = n / 4;
+    if (setup < 1) setup = 1;
+    if (setup > 63) setup = 63;
+    int strobe = n - 2 * setup;
+    if (strobe > 127) strobe = 127;
+    int hold = n - setup - strobe;
+    if (hold > 63) hold = 63;
+    if (strobe < 1) return -1;
+
+    s_info.reply_samples   = samples;
+    s_info.reply_setup     = setup;
+    s_info.reply_strobe    = strobe;
+    s_info.reply_hold      = hold;
+    s_info.reply_sample_ps = (uint32_t)((setup + strobe + hold) * tc * 1000.0 + 0.5);
+    s_reply_words     = samples / spw;
+    s_reply_len_units = (s_info.len_units == s_info.frame_samples)
+                      ? samples
+                      : samples * ((s_info.width == 8) ? 1 : (s_info.width == 16) ? 2 : 4);
+    s_read_stall_ns   = 4LL * samples * (int64_t)(s_info.reply_sample_ps / 1000) + 100000LL;
+
+    uint32_t ds = (s_width_code << SMI_DS_WIDTH_SHIFT) |
+                  ((uint32_t)setup << SMI_DS_SETUP_SHIFT) |
+                  ((uint32_t)hold  << SMI_DS_HOLD_SHIFT) |
+                  (uint32_t)strobe;
+    s_wr(SMI_CS, s_cs_base & ~SMI_CS_ENABLE);
+    s_wr(SMI_DSR0, ds);
+    s_wr(SMI_CS, s_cs_base | SMI_CS_CLEAR | SMI_CS_ERRORS);
+    if (s_rd(SMI_CS) & SMI_CS_SETERR) {
+        s_dump_regs("reply read settings were not accepted (SETERR)");
+        return -1;
+    }
+    return 0;
+}
+
 static void s_teardown(void)
 {
+    s_dma_teardown();
     if (s_smi) {
         s_wr(SMI_DMC, 0);
         s_wr(SMI_CS, 0);
@@ -762,6 +1170,8 @@ int dshot_init(const int *gpios, int count, const DshotConfig *cfg)
                    (s_info.samples_per_word == 2) ? 1 : 0;
     s_cs_base = SMI_CS_ENABLE | SMI_CS_WRITE |
                 (s_info.samples_per_word > 1 ? SMI_CS_PXLDAT : 0);
+    s_cs_read = s_cs_base & ~SMI_CS_WRITE;
+    s_reading = false;
 
     s_info.periph_base = s_periph_base();
     if (!s_info.periph_base) {
@@ -808,7 +1218,40 @@ int dshot_init(const int *gpios, int count, const DshotConfig *cfg)
                 (unsigned)s_info.plld_hz);
     }
 
-    /* The self-test left an all-low sample on the data lines. */
+    memset(s_idle_words, 0, sizeof(s_idle_words));
+    if (s_cfg.bidir) {
+        if (s_configure_reply() < 0) return s_fail();
+        for (int si = 0; si < s_info.frame_samples; si++)
+            s_idle_words[si >> s_word_shift] |= s_all_bits << s_shift[si & s_word_mask];
+        s_pins_pull_up();
+        /* Leave a high sample on the data lines before they become SMI
+         * outputs: an inverted line rests high. */
+        s_load_and_start(s_idle_words);
+        int64_t t0 = s_now_ns();
+        while (s_smi_busy(s_rd(SMI_CS)) && s_now_ns() - t0 < s_stall_ns)
+            ;
+
+        {
+            /* Pad words and the write request threshold decide how soon
+             * after the frame the chain turns the pins around. The
+             * environment can override them while tuning. */
+            const char *e;
+            s_info.pad_words = 4;
+            if ((e = getenv("DSHOT_DMA_PAD")))  s_info.pad_words = atoi(e);
+            if ((e = getenv("DSHOT_DMA_REQW"))) s_dma_reqw = atoi(e);
+            if (s_info.pad_words < 1 ||
+                s_info.frame_words + s_info.pad_words - 1 > s_info.fifo_words ||
+                s_dma_reqw < 1 || s_dma_reqw > 63) {
+                fprintf(stderr, "dshot: pad %d / REQW %d do not fit the FIFO\n",
+                        s_info.pad_words, s_dma_reqw);
+                return s_fail();
+            }
+            if (s_dma_setup() < 0) return s_fail();
+        }
+    }
+
+    /* The self-test left an all-low sample on the data lines (all-high when
+     * bidirectional). */
     if (!s_cfg.dry_run) {
         for (int i = 0; i < s_count; i++)
             s_gpio_fsel(s_gpios[i], GPIO_FSEL_ALT1);
@@ -830,6 +1273,16 @@ int dshot_init(const int *gpios, int count, const DshotConfig *cfg)
            s_info.setup, s_info.strobe, s_info.hold,
            s_info.fifo_capacity, s_info.fifo_words, s_info.frame_words,
            s_info.len_units, (unsigned)s_info.selftest_ns);
+    if (s_cfg.bidir) {
+        printf("  bidirectional: inverted frames, reply window %d samples x "
+               "%u.%03u ns = %u us (setup %d strobe %d hold %d)\n",
+               s_info.reply_samples,
+               (unsigned)(s_info.reply_sample_ps / 1000), (unsigned)(s_info.reply_sample_ps % 1000),
+               (unsigned)((uint64_t)s_info.reply_samples * s_info.reply_sample_ps / 1000000u),
+               s_info.reply_setup, s_info.reply_strobe, s_info.reply_hold);
+        printf("  DMA channel %d runs the cycle: %d pad words, REQW %d\n",
+               s_info.dma_channel, s_info.pad_words, s_dma_reqw);
+    }
     if (s_cfg.dry_run) {
         printf("  dry run: pins not switched, nothing reaches the header\n");
     } else {

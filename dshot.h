@@ -31,9 +31,23 @@
 /* =========================================================================
  * dshot — DShot frames out of the Secondary Memory Interface
  * =========================================================================
- * Self-contained: it maps the GPIO, SMI and clock-manager registers through
- * /dev/mem itself and needs no kernel driver, DMA channel or other library.
- * Root is required.
+ * Two modes, chosen at init (DshotConfig.bidir):
+ *
+ *   DShot (default)   Self-contained: it maps the GPIO, SMI and clock-manager
+ *                     registers through /dev/mem itself and needs no kernel
+ *                     driver, DMA channel or other library.
+ *   Bidirectional     The ESC answers every frame on the same wire with its
+ *                     eRPM (dshot_telem.h). Needs, on top of the above:
+ *                       - the dma-buffer kernel module of pi-lib-evl
+ *                         (/dev/dma_buffer, 1 MB of uncached memory); this
+ *                         library takes its last DSHOT_DMA_BUF_BYTES, pi-lib
+ *                         keeps to the rest (pibase.h DMA_BUF_RESERVED_TAIL);
+ *                       - one legacy DMA channel (DSHOT_BIDIR_DMA_CHANNEL
+ *                         unless set) that neither the kernel nor another
+ *                         library drives;
+ *                       - dshot_telem.c to decode the replies.
+ *
+ * Root is required in both.
  *
  * The SMI block clocks parallel words out on SD0-SD17 (GPIO 8-25) with a
  * cycle time its own clock sets in nanosecond steps. A DShot bit is drawn as
@@ -71,7 +85,34 @@ typedef struct {
     /* Leave the pins alone. The SMI is set up, tested and run exactly the
      * same, but nothing reaches the header. */
     bool dry_run;
+    /* Bidirectional DShot (see the top of this file for what it needs).
+     * Frames go out inverted (idle high) and the pins get pull-ups. A DMA
+     * channel runs each cycle in hardware: the frame out, the pins turned
+     * into inputs the moment it ends, the ESC replies sampled into memory,
+     * the pins back to driving high. dshot_send() only starts it; nothing
+     * waits on the CPU. dshot_bidir_collect() hands over the samples. */
+    bool bidir;
+    /* Bidirectional only. Time between reply samples; 0 spreads
+     * DSHOT_REPLY_MAX samples over DSHOT_REPLY_WINDOW_NS. */
+    int  reply_sample_ns;
+    /* Bidirectional only. Legacy DMA channel 1-14; 0 = DSHOT_BIDIR_DMA_CHANNEL.
+     * Init refuses a channel that is already running. */
+    int  dma_channel;
 } DshotConfig;
+
+/* Bidirectional only: where its DMA memory and channel come from. The
+ * dma-buffer module hands out DSHOT_DMABUF_SIZE bytes; this library uses the
+ * last DSHOT_DMA_BUF_BYTES and pi-lib-evl the rest. Both sides must agree:
+ * pibase.h DMA_BUF_RESERVED_TAIL is the same number. */
+#define DSHOT_DMABUF_DEV         "/dev/dma_buffer"
+#define DSHOT_DMABUF_SIZE        0x100000
+#define DSHOT_DMA_BUF_BYTES      0x10000
+#define DSHOT_BIDIR_DMA_CHANNEL  10       /* outside the kernel's picks on Pi 4 and Zero 2 W */
+
+/* How long after the end of a frame the replies are sampled: the ESC waits
+ * about 30 us, then sends 21 bits (56 us at DShot300). */
+#define DSHOT_REPLY_WINDOW_NS  105000
+#define DSHOT_REPLY_MAX        256      /* samples per motor per reply */
 
 typedef struct {
     /* fixed at init */
@@ -91,11 +132,20 @@ typedef struct {
     uint32_t t0h_ns, t1h_ns;    /* high time of a 0 and of a 1 as generated */
     uint32_t frame_ns;          /* 16 bits as generated */
     uint32_t selftest_ns;       /* measured START-to-idle time of one frame */
+    /* bidirectional only, fixed at init */
+    int      reply_samples;     /* samples per reply window */
+    int      reply_setup, reply_strobe, reply_hold;
+    uint32_t reply_sample_ps;
+    int      dma_channel;
+    int      pad_words;         /* idle words after the frame */
     /* running counters */
     uint32_t sends;
     uint32_t busy_skips;        /* send found the previous frame still going out */
     uint32_t fifo_errors;       /* SMI flagged a FIFO or settings error */
     uint32_t stall_recover;     /* SMI was reset because it never went idle */
+    uint32_t collects;          /* reply windows read out */
+    uint32_t reply_dropped;     /* window overwritten by a send before collect */
+    uint32_t dma_errors;        /* DMA channel flagged an error */
 } DshotInfo;
 
 /*
@@ -131,6 +181,19 @@ bool dshot_busy(void);
 
 /* Level of GPIO 0-31 as the pads see it, whatever function drives them. */
 uint32_t dshot_read_pins(void);
+
+/*
+ * Bidirectional only. The reply window of the last frame: level[m][i] is
+ * motor m's line at sample i (init gpios[] order), reply_sample_ps apart,
+ * starting a few microseconds after the frame. Decode with
+ * dshot_telem_decode_samples(). Returns
+ *    n  samples per motor (reply_samples)
+ *    0  nothing new since the last collect
+ *   -2  the cycle is still running
+ *   -1  not initialised in bidirectional mode
+ * A dshot_send() before collect overwrites the window (reply_dropped).
+ */
+int  dshot_bidir_collect(uint8_t level[][DSHOT_REPLY_MAX]);
 
 void dshot_get_info(DshotInfo *info);
 

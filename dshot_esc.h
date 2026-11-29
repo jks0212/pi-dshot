@@ -26,9 +26,12 @@
  * dshot_esc.h — DShot ESC protocol library
  *
  * Per-motor interface over dshot.h. A program includes this header and
- * compiles dshot_esc.c + dshot.c.
+ * compiles dshot_esc.c + dshot.c + dshot_telem.c.
  *
- *   - DShot150/300/600/1200.
+ *   - DShot150/300/600/1200, plain or bidirectional (esc_proto_set_bidir).
+ *     Plain DShot needs nothing but root. Bidirectional also needs the
+ *     dma-buffer kernel module of pi-lib-evl and a free DMA channel; see the
+ *     top of dshot.h.
  *   - Pins are GPIO 8-25 (SMI data lines).
  *   - Nothing repeats on its own. Every apply/arm/stop puts exactly one frame
  *     on the wire, so the caller has to keep calling esc_proto_apply() at its
@@ -40,6 +43,7 @@
 #define DSHOT_ESC_H
 
 #include <stdbool.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -117,6 +121,30 @@ void esc_proto_set_dry_run(bool on);
 
 /* Frames skipped because the previous one was still going out. */
 unsigned esc_proto_skipped(const EscProtoCtx *ctx);
+
+/* Call before esc_proto_init(). Bidirectional DShot: every frame goes out
+ * inverted and the ESCs answer it with their eRPM, which each apply/arm/stop
+ * reads back from the frame before. Needs the dma-buffer module and a DMA
+ * channel (dshot.h); esc_proto_init() fails without them. Off by default. */
+void esc_proto_set_bidir(bool on);
+int  esc_proto_is_bidir(const EscProtoCtx *ctx);
+
+typedef struct {
+    bool     valid;          /* an eRPM reply has arrived */
+    uint32_t erpm;           /* electrical rpm of the last eRPM reply, 0 = stopped */
+    uint32_t age_frames;     /* frames read back since that reply */
+    int      temperature_c;  /* Extended DShot Telemetry, -1 = none yet */
+    int      voltage_cv;     /* EDT, 0.01 V, -1 = none yet */
+    int      current_a;      /* EDT, -1 = none yet */
+    uint32_t replies;        /* frames answered and decoded */
+    uint32_t missing;        /* frames the ESC did not answer */
+    uint32_t bad;            /* answers that failed GCR or CRC */
+} EscTelemetry;
+
+/* The telemetry of motor motor_idx (init gpios[] order) as of the last
+ * apply/arm/stop. Not thread-safe against them: call from the same thread.
+ * Returns 0, or -1 (not bidirectional / bad index). */
+int esc_proto_telemetry(const EscProtoCtx *ctx, int motor_idx, EscTelemetry *out);
 
 #ifdef __cplusplus
 }

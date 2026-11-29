@@ -29,6 +29,7 @@
 #include <unistd.h>
 #include "dshot.h"
 #include "dshot_esc.h"
+#include "dshot_telem.h"
 
 #define DSHOT_MIN   48
 #define DSHOT_MAX   2047
@@ -51,16 +52,52 @@ struct EscProtoCtx {
     int                 current_us[MAX_MOTORS];
     int                 count;
     unsigned            skipped;
+    /* bidirectional */
+    bool                bidir;
+    double              reply_sample_ns;
+    double              reply_bit_ns;
+    EscTelemetry        telem[MAX_MOTORS];
+    uint8_t             level[MAX_MOTORS][DSHOT_REPLY_MAX];
 };
 
 static bool         s_dry_run = false;
+static bool         s_bidir   = false;
 static EscProtoCtx *s_active  = NULL;
 
 static const uint16_t s_stop[MAX_MOTORS];
 
+/* Decode the replies to the frame before this one. */
+static void s_take_replies(EscProtoCtx *ctx)
+{
+    int n = dshot_bidir_collect(ctx->level);
+    if (n <= 0) return;
+    for (int m = 0; m < ctx->count; m++) {
+        EscTelemetry *t = &ctx->telem[m];
+        DshotTelem    r;
+        int rc = dshot_telem_decode_samples(ctx->level[m], n, ctx->reply_sample_ns,
+                                            ctx->reply_bit_ns, &r);
+        t->age_frames++;
+        if (rc == DSHOT_TELEM_NO_REPLY) { t->missing++; continue; }
+        if (rc != DSHOT_TELEM_OK)       { t->bad++;     continue; }
+        t->replies++;
+        if (r.kind == DSHOT_TELEM_ERPM) {
+            t->valid      = true;
+            t->erpm       = r.erpm;
+            t->age_frames = 0;
+        } else if (r.edt_type == DSHOT_EDT_TEMPERATURE) {
+            t->temperature_c = r.edt_value;
+        } else if (r.edt_type == DSHOT_EDT_VOLTAGE) {
+            t->voltage_cv = r.edt_value * 25;
+        } else if (r.edt_type == DSHOT_EDT_CURRENT) {
+            t->current_a = r.edt_value;
+        }
+    }
+}
+
 /* 0 sent, 1 skipped (previous frame still on the wire), -1 error. */
 static int s_send(EscProtoCtx *ctx, const uint16_t *values)
 {
+    if (ctx->bidir) s_take_replies(ctx);
     int rc = dshot_send(values);
     if (rc == -2) {
         ctx->skipped++;
@@ -86,6 +123,11 @@ static int value_ok(int v)
 void esc_proto_set_dry_run(bool on)
 {
     s_dry_run = on;
+}
+
+void esc_proto_set_bidir(bool on)
+{
+    s_bidir = on;
 }
 
 EscProtoCtx *esc_proto_init(EscProto proto, const int *gpios, int count)
@@ -114,11 +156,24 @@ EscProtoCtx *esc_proto_init(EscProto proto, const int *gpios, int count)
         ctx->current_us[i] = DSHOT_MIN;
     }
 
-    DshotConfig cfg = { .kbit = ctx->proto->kbit, .dry_run = s_dry_run };
+    DshotConfig cfg = { .kbit = ctx->proto->kbit, .dry_run = s_dry_run,
+                        .bidir = s_bidir };
     if (dshot_init(ctx->gpios, count, &cfg) < 0) {
         fprintf(stderr, "esc_proto_init: dshot_init failed\n");
         free(ctx);
         return NULL;
+    }
+    if (s_bidir) {
+        DshotInfo info;
+        dshot_get_info(&info);
+        ctx->bidir           = true;
+        ctx->reply_sample_ns = info.reply_sample_ps / 1000.0;
+        ctx->reply_bit_ns    = dshot_telem_bit_ns(ctx->proto->kbit);
+        for (int i = 0; i < count; i++) {
+            ctx->telem[i].temperature_c = -1;
+            ctx->telem[i].voltage_cv    = -1;
+            ctx->telem[i].current_a     = -1;
+        }
     }
 
     /* Pins low is not a frame. Start the line off with one MOTOR_STOP; the
@@ -242,4 +297,17 @@ void esc_proto_dump(const EscProtoCtx *ctx)
 unsigned esc_proto_skipped(const EscProtoCtx *ctx)
 {
     return ctx ? ctx->skipped : 0;
+}
+
+int esc_proto_is_bidir(const EscProtoCtx *ctx)
+{
+    return (ctx && ctx->bidir) ? 1 : 0;
+}
+
+int esc_proto_telemetry(const EscProtoCtx *ctx, int motor_idx, EscTelemetry *out)
+{
+    if (!ctx || !ctx->bidir || !out || motor_idx < 0 || motor_idx >= ctx->count)
+        return -1;
+    *out = ctx->telem[motor_idx];
+    return 0;
 }
