@@ -97,28 +97,41 @@ int main(void)
         }
     }
 
-    /* sampled replies */
-    const double bit_ns = dshot_telem_bit_ns(300);
-    const double rates[]  = { 333.3, 500.0, 666.7, 800.0, 900.0 };
-    const double errs[]   = { -0.04, -0.02, 0.0, 0.02, 0.04 };
+    /* sampled replies, at every speed and by samples per reply bit (the
+     * windows of dshot.h take 4, or 3.3 at DShot1200), with the edges
+     * jittered by 5.6 % of a bit (150 ns at DShot300) */
+    const int    speeds[] = { 150, 300, 600, 1200 };
+    const double per_bit[] = { 8.0, 5.33, 4.0, 3.33, 2.963 };
+    const double errs[]    = { -0.04, -0.02, 0.0, 0.02, 0.04 };
     uint8_t lv[MAX_SAMPLES];
-    for (unsigned r = 0; r < sizeof(rates) / sizeof(rates[0]); r++) {
-        for (unsigned e = 0; e < sizeof(errs) / sizeof(errs[0]); e++) {
-            int bad = 0, total = 0;
-            for (uint32_t d = 0; d < 4096; d++) {
-                int n = s_synth((uint16_t)d, rates[r], bit_ns, errs[e], 150.0, lv);
-                DshotTelem t;
-                int rc = dshot_telem_decode_samples(lv, n, rates[r], bit_ns, &t);
-                total++;
-                if (rc != DSHOT_TELEM_OK || !s_check((uint16_t)d, &t)) bad++;
+    printf("wrong of 4096 replies, by ESC clock error:\n");
+    for (unsigned s = 0; s < sizeof(speeds) / sizeof(speeds[0]); s++) {
+        const double bit_ns = dshot_telem_bit_ns(speeds[s]);
+        for (unsigned r = 0; r < sizeof(per_bit) / sizeof(per_bit[0]); r++) {
+            double sample_ns = bit_ns / per_bit[r];
+            bool   flagged   = false;
+            printf("DShot%-4d %.2f per bit (%6.1f ns):", speeds[s], per_bit[r], sample_ns);
+            for (unsigned e = 0; e < sizeof(errs) / sizeof(errs[0]); e++) {
+                int bad = 0;
+                for (uint32_t d = 0; d < 4096; d++) {
+                    int n = s_synth((uint16_t)d, sample_ns, bit_ns, errs[e],
+                                    0.05625 * bit_ns, lv);
+                    DshotTelem t;
+                    int rc = dshot_telem_decode_samples(lv, n, sample_ns, bit_ns, &t);
+                    if (rc != DSHOT_TELEM_OK || !s_check((uint16_t)d, &t)) bad++;
+                }
+                printf("  %+.0f%% %4d", 100 * errs[e], bad);
+                /* at every rate here, +-2 % clock must be clean */
+                if (bad && errs[e] >= -0.02 && errs[e] <= 0.02) {
+                    fails++;
+                    flagged = true;
+                }
             }
-            printf("sample %6.1f ns  ESC clock %+4.0f %%  : %4d / %d wrong%s\n",
-                   rates[r], 100 * errs[e], bad, total, bad ? "  <--" : "");
-            /* up to 900 ns sampling and +-2 % clock must be clean */
-            if (bad && rates[r] <= 900.0 && errs[e] >= -0.02 && errs[e] <= 0.02)
-                fails++;
+            printf("%s\n", flagged ? "  <--" : "");
         }
     }
+
+    const double bit_ns = dshot_telem_bit_ns(300);
 
     /* an idle line is no reply */
     memset(lv, 1, sizeof(lv));

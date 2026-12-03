@@ -94,7 +94,8 @@ int esc_proto_set_all(EscProtoCtx *ctx, int pulse_us);
  *    0  frame started
  *    1  the previous frame was still going out, so this one was skipped
  *   -1  error
- * Called slower than one frame time it never returns 1.
+ * Called slower than one frame time it never returns 1; bidirectional, one
+ * cycle (esc_proto_cycle_ns), less the wait set with esc_proto_set_wait_us().
  */
 int esc_proto_apply(EscProtoCtx *ctx);
 
@@ -128,6 +129,26 @@ unsigned esc_proto_skipped(const EscProtoCtx *ctx);
  * channel (dshot.h); esc_proto_init() fails without them. Off by default. */
 void esc_proto_set_bidir(bool on);
 int  esc_proto_is_bidir(const EscProtoCtx *ctx);
+
+/* Call before esc_proto_init(). Bidirectional: how long apply/arm/stop may
+ * wait for the cycle before to end, rather than skip their frame. For sends
+ * spaced close to one cycle with some jitter. 0 (the default) = never wait. */
+void esc_proto_set_wait_us(int us);
+
+/* Bidirectional: one cycle as timed at init, from the send until the pins
+ * drive again after the reply window. Sends closer together than this skip
+ * frames. 0 when not bidirectional. */
+uint32_t esc_proto_cycle_ns(const EscProtoCtx *ctx);
+
+typedef struct {
+    uint32_t sent;           /* frames put on the wire */
+    uint32_t skipped;        /* frames skipped, the one before still running */
+    uint32_t waits;          /* bidirectional: sends that waited for the cycle before */
+    uint32_t wait_max_ns;    /* the longest of those waits */
+} EscProtoStats;
+
+/* Counters since init. Same thread as apply/arm/stop. */
+void esc_proto_stats(const EscProtoCtx *ctx, EscProtoStats *out);
 
 typedef struct {
     bool     valid;          /* an eRPM reply has arrived */

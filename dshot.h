@@ -86,18 +86,25 @@ typedef struct {
      * same, but nothing reaches the header. */
     bool dry_run;
     /* Bidirectional DShot (see the top of this file for what it needs).
-     * Frames go out inverted (idle high) and the pins get pull-ups. A DMA
-     * channel runs each cycle in hardware: the frame out, the pins turned
-     * into inputs the moment it ends, the ESC replies sampled into memory,
-     * the pins back to driving high. dshot_send() only starts it; nothing
-     * waits on the CPU. dshot_bidir_collect() hands over the samples. */
+     * Frames go out inverted (idle high) and the pins get pull-ups.
+     * dshot_send() loads the frame into the SMI FIFO and starts it; a DMA
+     * channel runs the rest of the cycle in hardware: the pins turned into
+     * inputs the moment the frame ends, the ESC replies sampled into memory,
+     * the pins back to driving high. dshot_bidir_collect() hands over the
+     * samples. DshotInfo.cycle_ns says how long a cycle takes. */
     bool bidir;
-    /* Bidirectional only. Time between reply samples; 0 spreads
-     * DSHOT_REPLY_SAMPLES samples over DSHOT_REPLY_WINDOW_NS. */
+    /* Bidirectional only. Time between reply samples; 0 spreads the speed's
+     * samples over its reply window (the table at DSHOT_REPLY_MAX). */
     int  reply_sample_ns;
     /* Bidirectional only. Legacy DMA channel 1-14; 0 = DSHOT_BIDIR_DMA_CHANNEL.
      * Init refuses a channel that is already running. */
     int  dma_channel;
+    /* Bidirectional only. How long dshot_bidir_collect*() may wait for a
+     * cycle that has not ended yet before it gives up and returns -2. For a
+     * caller whose sends come close to cycle_ns apart with some jitter: a
+     * short wait then costs less than the skipped frame that follows -2.
+     * 0 = do not wait. */
+    int  wait_ns;
 } DshotConfig;
 
 /* Bidirectional only: where its DMA memory and channel come from. The
@@ -109,10 +116,17 @@ typedef struct {
 #define DSHOT_DMA_BUF_BYTES      0x10000
 #define DSHOT_BIDIR_DMA_CHANNEL  10       /* outside the kernel's picks on Pi 4 and Zero 2 W */
 
-/* How long after the end of a frame the replies are sampled: the ESC waits
- * about 30 us, then sends 21 bits (56 us at DShot300). */
-#define DSHOT_REPLY_WINDOW_NS  105000
-#define DSHOT_REPLY_SAMPLES    160      /* samples per window: 0.66 us apart, 4 per reply bit */
+/* The reply window opens as the pins turn into inputs, a few microseconds
+ * after the frame. The ESC starts about 30 us after the frame at every speed
+ * (Bluejay 0.21 uses one start delay for all of them) and sends 21 bits at
+ * 5/4 of the command rate, so the window and its samples depend on the speed:
+ *                window  samples  per reply bit  21 bits take
+ *     DShot150   170 us    128        4.0          112 us
+ *     DShot300   105 us    160        4.1           56 us   Bluejay: first edge ~30 us in
+ *     DShot600    64 us    192        4.0           28 us   a cycle fits 8 kHz
+ *     DShot1200   52 us    256        3.3           14 us   DSHOT_REPLY_MAX
+ * The environment variables DSHOT_REPLY_WINDOW_NS and DSHOT_REPLY_SAMPLES
+ * override them while tuning. DshotInfo reports what was set up. */
 #define DSHOT_REPLY_MAX        256      /* most samples a window can have */
 #define DSHOT_REPLY_EDGES_MAX  40       /* level changes kept per motor (a reply has up to 22) */
 
@@ -149,6 +163,10 @@ typedef struct {
     uint32_t reply_sample_ps;
     int      dma_channel;
     int      pad_words;         /* idle words after the frame */
+    /* One cycle as timed at init, from the call to dshot_send() until the
+     * DMA chain has ended (frame, reply window, back to write mode). Sends
+     * closer together than this find the last cycle still running. */
+    uint32_t cycle_ns;
     /* running counters */
     uint32_t sends;
     uint32_t busy_skips;        /* send found the previous frame still going out */
@@ -157,6 +175,8 @@ typedef struct {
     uint32_t collects;          /* reply windows read out */
     uint32_t reply_dropped;     /* window overwritten by a send before collect */
     uint32_t dma_errors;        /* DMA channel flagged an error */
+    uint32_t waits;             /* collects that waited for the cycle to end (wait_ns) */
+    uint32_t wait_max_ns;       /* the longest of those waits */
 } DshotInfo;
 
 /*
@@ -200,7 +220,7 @@ uint32_t dshot_read_pins(void);
  * dshot_telem_decode_samples(). Returns
  *    n  samples per motor (reply_samples)
  *    0  nothing new since the last collect
- *   -2  the cycle is still running
+ *   -2  the cycle is still running (after waiting up to wait_ns for it)
  *   -1  not initialised in bidirectional mode
  * A dshot_send() before collect overwrites the window (reply_dropped).
  */

@@ -270,17 +270,38 @@ uses 10.
 
 ### One cycle
 
-`dshot_send()` (through `esc_proto_apply()`) only starts a chain of DMA
-control blocks; the CPU waits for nothing:
+`dshot_send()` (through `esc_proto_apply()`) puts the SMI in write mode,
+writes the frame and all but one of the idle pad words after it into the
+FIFO, starts a chain of DMA control blocks and then the SMI. The frame
+leaves at once; the chain does the rest and the CPU waits for nothing:
 
-1. SMI to write mode; the frame and the idle pad words after it into the
-   FIFO; START.
-2. The last pad word is paced by the SMI's DMA request, which only comes
+1. The last pad word, paced by the SMI's DMA request, which only comes
    when the FIFO has drained, so this step ends just after the frame.
-3. SMI to read mode: the pins become inputs (pull-ups on) 3.4 µs after the
-   frame; 160 samples, 0.66 µs apart (106 µs), go to memory.
-4. SMI back to write mode and one idle word out, so the SMI drives the line
+2. SMI to read mode: the pins become inputs (pull-ups on) 3.4 µs after the
+   frame, and the reply window goes to memory.
+3. SMI back to write mode and one idle word out, so the SMI drives the line
    high until the next frame.
+
+The window depends on the speed, since the ESC starts its reply about
+30 µs after the frame at every speed and sends it at 5/4 of the frame rate
+(the table in `dshot.h`):
+
+| | Window | Samples | 21 reply bits take | One cycle, send to end: Pi 4 | Zero 2 W |
+|---|---|---|---|---|---|
+| DShot150 | 170 µs | 128 | 112 µs | 288 µs | 287 µs |
+| DShot300 | 105 µs | 160 | 56 µs | 167 µs | 167 µs |
+| DShot600 | 64 µs | 192 | 28 µs | 99 µs | 96 µs |
+| DShot1200 | 52 µs | 256 | 14 µs | 76 µs | 71 µs |
+
+`DshotInfo.cycle_ns` gives the cycle as timed at init. Sends closer
+together than that find the chain still running and skip their frame
+(`busy_skips`). `DshotConfig.wait_ns` (`esc_proto_set_wait_us()`) lets the
+read-back wait a little for it instead: for a caller whose sends come close
+to one cycle apart with some jitter, such as DShot600 at 8 kHz.
+
+The chain used to load the frame as well, which put about 15 µs between
+`dshot_send()` and the frame; DShot300 took 180 µs from send to end, and
+DShot600 (with the 105 µs window then used at every speed) 153 µs.
 
 The next `apply` takes the window and decodes it. It copies the samples
 out of uncached memory in one go, keeps only where each motor's line
@@ -289,24 +310,33 @@ whole, and at 16-bit width both samples of a word are compared at once and
 only the pins that changed are visited), and decodes from those
 (`dshot_telem_decode_timed()`, with the run lengths for every gap worked
 out once at init). The window has no more samples than the decoder needs
-(`DSHOT_REPLY_SAMPLES`), since reading them back costs the most. Frames are
+(about 4 per reply bit), since reading them back costs the most. Frames are
 built from a template laid out at init: only the samples that carry the
 bits are filled in per frame (plain DShot too).
 
-| Measured (DShot300, 4 motors) | Pi 4 | Zero 2 W at 600 MHz |
-|---|---|---|
-| `esc_proto_apply()`, plain DShot | — | 4.3 µs |
-| `esc_proto_apply()`, bidirectional, every motor answering | 4.2 µs | 13.5 µs |
-| `esc_proto_apply()`, bidirectional, motors spinning (fewer answers) | — | 9.3 µs |
-| of which: send (frame into DMA memory, chain started) | 2.0 µs | 3.0 µs |
-| of which: window to level changes (copy + scan) | — | 7.4 µs |
-| of which: decoding 4 replies | — | 3.1 µs |
-| Start of the chain to the frame on the wire | ~15 µs | ~15 µs |
-| Frame end to pins as inputs | 3.4 µs | 3.4 µs |
-| Reply start after the frame (Bluejay 0.21) | — | ~33 µs |
+Measured on a Zero 2 W at 1 GHz with four Bluejay 0.21 ESCs, propellers
+off; spinning is DShot value 400, about 42 000 eRPM. Times are means over a
+second.
 
-A Zero 2 W whose kernel has no cpufreq driver stays at `arm_freq_min`
-(600 MHz) unless `force_turbo=1` is set; the figures above are at 600 MHz.
+| | DShot300, 4 kHz | DShot600, 4 kHz | DShot600, 8 kHz |
+|---|---|---|---|
+| `esc_proto_apply()`, motors stopped (every motor answering) | 9.4 µs | 10.1 µs | 10.1 µs |
+| `esc_proto_apply()`, motors spinning | 9.1 µs | 9.7 µs | 9.0 µs |
+| `dshot_send()` | 2.4 µs | 2.3 µs | 2.4 µs |
+| Answers, motors stopped | 100 % | 100 % | 100 % |
+| Answers, motors spinning | 100 % | 97 % | 73 % |
+| First edge of the reply, into the window | 27.6–30.9 µs | 26.9–29.6 µs | 26.9–29.6 µs |
+| Last edge of the reply, into the window | up to 81.3 of 107.5 µs | up to 55.1 of 64.5 µs | up to 55.1 of 64.5 µs |
+
+The edges stayed where they were from a stopped motor up to 81 000 eRPM.
+How often a spinning motor answers depends on its speed: at DShot600 and
+4 kHz, 81 % at value 150 (17 000 eRPM), 97 % at 400 and 94 % at 800
+(81 000 eRPM). At 8 kHz with `wait_ns` 20 µs no frame was skipped in
+80 000, stopped or spinning. On the Pi 4 (600 MHz, no cpufreq) with no ESC
+the send takes 4.4 µs and a whole apply 6.7 µs at DShot600.
+
+A Zero 2 W whose kernel has no cpufreq driver runs at `arm_freq_min`, 600 MHz
+unless it is set higher (the board above has `arm_freq_min=1000`).
 
 `dshot_bidir_collect()` (one byte per sample and motor) is still there for
 looking at raw windows; it costs about twice as much.
@@ -316,9 +346,14 @@ looking at raw windows; it costs about twice as much.
 - A stopped motor answers `0xFFF` (eRPM 0). Running, eRPM is electrical
   rpm: divide by the motor's pole pairs for shaft rpm.
 - Bluejay needs about 0.4 s of inverted frames before it answers.
-- While the motor runs, Bluejay 0.21 answers about 1.7-1.8 thousand frames a
-  second, whatever the frame rate: 45 % of frames at 4 kHz, 83 % at 2 kHz,
-  all of them at 1 kHz. When stopped it answers every frame at 4 kHz.
+- While the motor runs, Bluejay 0.21 does not answer every frame. With this
+  version on the board above (propellers off, about 42 000 eRPM): every frame
+  at DShot300 and 4 kHz, 97 % at DShot600 and 4 kHz, 73 % (about 5 900 a
+  second) at DShot600 and 8 kHz. A bench with the first version of this code
+  (2026-11-30) saw about 1.7-1.8 thousand answers a second
+  whatever the frame rate: 45 % of frames at 4 kHz, 83 % at 2 kHz, all of
+  them at 1 kHz. What makes the difference is not known.
+- When stopped it answers every frame, at 8 kHz too.
 - The reply is GCR coded and sent as level changes: a level change is a 1.
 
 ---
@@ -360,12 +395,17 @@ spaces.
 | `-d <sec>` | run time, then stop | until Ctrl-C |
 | `-y` | dry run: the SMI runs, the pins are not switched | off |
 | `-b` | bidirectional DShot: also prints every motor's eRPM and answer rate once a second (needs `/dev/dma_buffer`) | off |
+| `-w <us>` | with `-b`: wait up to this long for the cycle before rather than skip the frame | 0 |
 | `-l` | loopback check, then exit (cannot go with `-y` or `-b`) | off |
 
 `-r` has to leave at least 20 µs between frames, so the highest rate is
 about 7.8 kHz at DShot150, 13.6 kHz at DShot300, 21 kHz at DShot600 and
-29 kHz at DShot1200. A higher rate is refused at start. With `-b` the reply
-window adds 135 µs, so DShot300 goes up to about 4.8 kHz.
+29 kHz at DShot1200. A higher rate is refused at start. With `-b` a frame
+also waits for the cycle before (`DshotInfo.cycle_ns`, printed at init):
+on the Pi 4 about 3.4 kHz at DShot150, 6 kHz at DShot300, 10 kHz at
+DShot600 and 13 kHz at DShot1200, and `-w` stretches that by its wait.
+DShot600 at 8 kHz ran 32000 frames on the Pi 4 without a skip with
+`-w 20`.
 
 #### Exit status
 

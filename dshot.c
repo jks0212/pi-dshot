@@ -184,7 +184,7 @@ typedef struct {
 } DmaCb;
 
 enum {
-    RV_W_DISABLE, RV_W_LEN, RV_W_ENABLE, RV_W_START,
+    RV_W_DISABLE, RV_W_ENABLE, RV_W_START,
     RV_R_DISABLE, RV_R_LEN, RV_R_ENABLE, RV_R_START,
     RV_IDLE_LEN,
     RV_COUNT
@@ -196,9 +196,10 @@ static uint8_t           *s_dmabuf  = NULL;     /* whole /dev/dma_buffer mapping
 static uint32_t           s_dmabuf_bus = 0;     /* bus address of s_dmabuf */
 static volatile DmaCb    *s_cb      = NULL;
 static volatile uint32_t *s_regval  = NULL;
-static volatile uint32_t *s_txwords = NULL;     /* frame + pad words */
+static volatile uint32_t *s_idle_dma = NULL;    /* one idle word the chain writes */
 static volatile uint32_t *s_rxwords = NULL;     /* reply samples */
 static int                s_dma_reqw = 2;
+static uint32_t  s_tx_len_units = 0;            /* SMI_L for the frame and its pad */
 static int       s_reply_len_units = 0;
 static int       s_reply_words = 0;
 
@@ -514,19 +515,24 @@ static void s_recover(void)
 }
 
 /* =========================================================================
- * Bidirectional: the DMA chain
+ * Bidirectional: one cycle
  *
- * One chain of control blocks per frame:
- *   1-3  write mode: disable, frame length, enable and clear the FIFO
- *   4    the frame and all but one idle pad word into the FIFO (no pacing)
- *   5    START
- *   6    the last pad word, paced by the SMI: the request only comes once
+ * dshot_send() itself puts the SMI in write mode with the length of the
+ * frame and its idle pad, writes the frame and all but one pad word into the
+ * FIFO, starts the DMA chain and then the SMI. The chain:
+ *   1    the last pad word, paced by the SMI: the request only comes once
  *        the FIFO has drained below REQW words, so this block ends after
  *        the frame has gone out and only idle pad words are left
- *   7-10 read mode: disable (aborts the rest of the pad, the pins become
+ *   2-5  read mode: disable (aborts the rest of the pad, the pins become
  *        inputs), reply length, enable and clear, START
- *   11   reply samples from the FIFO into memory, paced by the SMI
+ *   6    reply samples from the FIFO into memory, paced by the SMI
+ *   7-11 back to write mode, one idle word out
  * The pad words hold the line high, so cutting them short is harmless.
+ *
+ * The chain used to load the frame as well. That put about 15 us between
+ * dshot_send() and the frame on the Pi 4 and the Zero 2 W alike, a cycle's
+ * worth of time that matters at DShot600 and 8 kHz; the CPU loads it in a
+ * few microseconds.
  * ========================================================================= */
 static inline uint32_t s_bus(const volatile void *p)
 {
@@ -572,8 +578,8 @@ static void s_dma_build_chain(void)
     const uint32_t reg = DMA_TI_WAIT_RESP | DMA_TI_NO_WIDE;
     int tx_words = s_info.frame_words + s_info.pad_words;
 
+    s_tx_len_units         = s_len_units(tx_words * s_info.samples_per_word);
     s_regval[RV_W_DISABLE] = s_cs_base & ~SMI_CS_ENABLE;
-    s_regval[RV_W_LEN]     = s_len_units(tx_words * s_info.samples_per_word);
     s_regval[RV_W_ENABLE]  = s_cs_base | SMI_CS_CLEAR | SMI_CS_ERRORS;
     s_regval[RV_W_START]   = s_cs_base | SMI_CS_START;
     s_regval[RV_R_DISABLE] = s_cs_read & ~SMI_CS_ENABLE;
@@ -583,14 +589,8 @@ static void s_dma_build_chain(void)
     s_regval[RV_IDLE_LEN]  = s_len_units(s_info.samples_per_word);
 
     int i = 0;
-    s_cb_set(i++, reg, s_bus(&s_regval[RV_W_DISABLE]), smi + SMI_CS, 4);
-    s_cb_set(i++, reg, s_bus(&s_regval[RV_W_LEN]),     smi + SMI_L,  4);
-    s_cb_set(i++, reg, s_bus(&s_regval[RV_W_ENABLE]),  smi + SMI_CS, 4);
-    s_cb_set(i++, reg | DMA_TI_SRC_INC, s_bus(s_txwords), smi + SMI_D,
-             (uint32_t)(tx_words - 1) * 4);
-    s_cb_set(i++, reg, s_bus(&s_regval[RV_W_START]),   smi + SMI_CS, 4);
     s_cb_set(i++, reg | DMA_TI_DEST_DREQ | DMA_TI_PERMAP(DREQ_SMI),
-             s_bus(&s_txwords[tx_words - 1]), smi + SMI_D, 4);
+             s_bus(s_idle_dma), smi + SMI_D, 4);
     s_cb_set(i++, reg, s_bus(&s_regval[RV_R_DISABLE]), smi + SMI_CS, 4);
     s_cb_set(i++, reg, s_bus(&s_regval[RV_R_LEN]),     smi + SMI_L,  4);
     s_cb_set(i++, reg, s_bus(&s_regval[RV_R_ENABLE]),  smi + SMI_CS, 4);
@@ -603,8 +603,20 @@ static void s_dma_build_chain(void)
     s_cb_set(i++, reg, s_bus(&s_regval[RV_W_DISABLE]), smi + SMI_CS, 4);
     s_cb_set(i++, reg, s_bus(&s_regval[RV_IDLE_LEN]),  smi + SMI_L,  4);
     s_cb_set(i++, reg, s_bus(&s_regval[RV_W_ENABLE]),  smi + SMI_CS, 4);
-    s_cb_set(i++, reg, s_bus(&s_txwords[tx_words - 1]), smi + SMI_D, 4);
+    s_cb_set(i++, reg, s_bus(s_idle_dma),              smi + SMI_D,  4);
     s_cb_set(i++, reg, s_bus(&s_regval[RV_W_START]),   smi + SMI_CS, 4);
+}
+
+/* Write mode with the length of the frame and its pad, and the FIFO loaded
+ * with all of it but the last pad word, which the chain adds once the frame
+ * has drained. The SMI is idle here: the chain before has ended. */
+static void s_dma_load(const uint32_t *w)
+{
+    s_set_len((int)s_tx_len_units);
+    for (int i = 0; i < s_info.frame_words; i++)
+        s_wr(SMI_D, w[i]);
+    for (int i = 1; i < s_info.pad_words; i++)
+        s_wr(SMI_D, s_idle_words[0]);
 }
 
 static int s_dma_send(const uint16_t *frames)
@@ -626,17 +638,38 @@ static int s_dma_send(const uint16_t *frames)
 
     uint32_t w[MAX_WORDS];
     s_build_words(frames, w);
-    for (int i = 0; i < s_info.frame_words; i++)
-        s_txwords[i] = w[i];
+    s_dma_load(w);
 
+    /* The chain starts before the frame: it waits on the FIFO, so a delay
+     * between the two can only hold the frame back, never leave it waiting
+     * for its last pad word with the reply due. */
     s_dma_ch[REG(DMA_CS)]       = DMA_CS_END;            /* clear the last END */
     s_dma_ch[REG(DMA_CONBLK_AD)] = s_bus(&s_cb[0]);
     s_dma_ch[REG(DMA_CS)]       = DMA_CS_ACTIVE | DMA_CS_PRIO(8) |
                                   DMA_CS_PANIC(15) | DMA_CS_WAIT_WR;
+    s_wr(SMI_CS, s_cs_base | SMI_CS_START);
     s_last_start_ns = s_now_ns();
     s_reading = true;
     s_info.sends++;
     return 0;
+}
+
+/* The chain's status, after waiting up to wait_ns for it to end. */
+static uint32_t s_dma_wait(void)
+{
+    uint32_t cs = s_dma_ch[REG(DMA_CS)];
+    if (!(cs & DMA_CS_ACTIVE) || s_cfg.wait_ns <= 0) return cs;
+
+    int64_t t0 = s_now_ns();
+    int64_t t  = t0;
+    for (;;) {
+        t  = s_now_ns();
+        cs = s_dma_ch[REG(DMA_CS)];
+        if (!(cs & DMA_CS_ACTIVE) || t - t0 > s_cfg.wait_ns) break;
+    }
+    s_info.waits++;
+    if ((uint32_t)(t - t0) > s_info.wait_max_ns) s_info.wait_max_ns = (uint32_t)(t - t0);
+    return cs;
 }
 
 /* Whether the last cycle's samples are ready: 1 ready (copied into rx),
@@ -644,7 +677,7 @@ static int s_dma_send(const uint16_t *frames)
 static int s_dma_take(uint32_t *rx)
 {
     if (!s_reading) return 0;
-    uint32_t cs = s_dma_ch[REG(DMA_CS)];
+    uint32_t cs = s_dma_wait();
     if (cs & DMA_CS_ACTIVE) {
         if (s_now_ns() - s_last_start_ns <= s_stall_ns + s_read_stall_ns) return -2;
         s_info.stall_recover++;
@@ -824,14 +857,12 @@ static int s_dma_setup(void)
 
     uint8_t *base = s_dmabuf + DMABUF_SIZE - DSHOT_DMA_BUF_BYTES;
     memset(base, 0, DSHOT_DMA_BUF_BYTES);
-    s_cb      = (volatile DmaCb *)base;                       /* 32-byte aligned */
-    s_regval  = (volatile uint32_t *)(base + 0x400);
-    s_txwords = (volatile uint32_t *)(base + 0x800);
-    s_rxwords = (volatile uint32_t *)(base + 0x1000);
+    s_cb       = (volatile DmaCb *)base;                      /* 32-byte aligned */
+    s_regval   = (volatile uint32_t *)(base + 0x400);
+    s_idle_dma = (volatile uint32_t *)(base + 0x800);
+    s_rxwords  = (volatile uint32_t *)(base + 0x1000);
 
-    /* idle pad after the frame */
-    for (int i = 0; i < s_info.pad_words; i++)
-        s_txwords[s_info.frame_words + i] = s_idle_words[0];
+    *s_idle_dma = s_idle_words[0];
 
     s_dma[REG(DMA_ENABLE)] |= 1u << ch;
     s_dma_reset();
@@ -846,6 +877,32 @@ static int s_dma_setup(void)
     s_wr(SMI_CS, s_cs_base | SMI_CS_CLEAR | SMI_CS_ERRORS);
     s_info.dma_channel = ch;
     return 0;
+}
+
+/* Time a few cycles, from the send until the chain has ended, while the
+ * pins are not yet the SMI's: nothing reaches the ESC. The shortest stands
+ * for the cycle; the others were held up by whatever ran meanwhile. */
+static void s_dma_time_cycle(void)
+{
+    uint16_t frames[DSHOT_MAX_MOTORS];
+    for (int m = 0; m < s_count; m++)
+        frames[m] = s_dshot_frame(0);
+
+    int64_t best = 0;
+    for (int k = 0; k < 5; k++) {
+        int64_t t0 = s_now_ns();
+        if (s_dma_send(frames) < 0) continue;
+        int64_t t = t0;
+        bool ended = false;
+        while (!ended && t - t0 <= s_stall_ns + s_read_stall_ns) {
+            t     = s_now_ns();
+            ended = !s_dma_active();
+        }
+        s_reading = false;
+        if (ended && (best == 0 || t - t0 < best)) best = t - t0;
+    }
+    s_info.cycle_ns = (uint32_t)best;
+    s_info.sends    = 0;
 }
 
 static void s_dma_teardown(void)
@@ -1159,6 +1216,14 @@ static int s_configure(int spb)
     return (s_info.frame_words > s_info.fifo_capacity) ? 1 : 0;
 }
 
+/* The reply window of each speed (the table in dshot.h). */
+static const struct { int kbit, window_ns, samples; } s_reply_windows[] = {
+    {  150, 170000, 128 },
+    {  300, 105000, 160 },
+    {  600,  64000, 192 },
+    { 1200,  52000, 256 },
+};
+
 /* Read timing for the reply window, on the clock the frames already use.
  * The DMA chain drains the FIFO as it fills, so the window is not limited by
  * the FIFO depth. */
@@ -1166,18 +1231,29 @@ static int s_configure_reply(void)
 {
     double tc  = (double)s_info.clk_divi * 1e9 / (double)s_info.plld_hz;
     int    spw = s_info.samples_per_word;
+    int    window_ns = 0, samples = 0;
+    for (size_t i = 0; i < sizeof(s_reply_windows) / sizeof(s_reply_windows[0]); i++) {
+        if (s_reply_windows[i].kbit == s_cfg.kbit) {
+            window_ns = s_reply_windows[i].window_ns;
+            samples   = s_reply_windows[i].samples;
+        }
+    }
     /* Every sample is read back out of uncached memory, which is most of
      * the CPU time a cycle costs, so the window gets no more samples than
-     * the decoder needs. The environment can override it while tuning. */
-    int    samples = DSHOT_REPLY_SAMPLES;
-    const char *e  = getenv("DSHOT_REPLY_SAMPLES");
-    if (e) samples = atoi(e);
+     * the decoder needs. The environment can override both while tuning. */
+    const char *e;
+    if ((e = getenv("DSHOT_REPLY_WINDOW_NS"))) window_ns = atoi(e);
+    if ((e = getenv("DSHOT_REPLY_SAMPLES")))   samples   = atoi(e);
+    if (window_ns < 10000) {
+        fprintf(stderr, "dshot: reply window %d ns is too short\n", window_ns);
+        return -1;
+    }
     if (samples < 32) samples = 32;
     if (samples > DSHOT_REPLY_MAX) samples = DSHOT_REPLY_MAX;
     samples -= samples % spw;
 
     double want = (s_cfg.reply_sample_ns > 0) ? (double)s_cfg.reply_sample_ns
-                                              : (double)DSHOT_REPLY_WINDOW_NS / samples;
+                                              : (double)window_ns / samples;
     int n = (s_cfg.reply_sample_ns > 0) ? (int)(want / tc + 0.5) : (int)(want / tc + 0.999);
     if (n < 3) n = 3;
     if (n > SMI_CYCLE_MAX) n = SMI_CYCLE_MAX;
@@ -1388,6 +1464,11 @@ int dshot_init(const int *gpios, int count, const DshotConfig *cfg)
             }
             if (s_dma_setup() < 0) return s_fail();
         }
+        s_dma_time_cycle();
+        if (s_info.cycle_ns == 0) {
+            fprintf(stderr, "dshot: the DMA cycle never ended\n");
+            return s_fail();
+        }
     }
 
     /* The self-test left an all-low sample on the data lines (all-high when
@@ -1420,8 +1501,10 @@ int dshot_init(const int *gpios, int count, const DshotConfig *cfg)
                (unsigned)(s_info.reply_sample_ps / 1000), (unsigned)(s_info.reply_sample_ps % 1000),
                (unsigned)((uint64_t)s_info.reply_samples * s_info.reply_sample_ps / 1000000u),
                s_info.reply_setup, s_info.reply_strobe, s_info.reply_hold);
-        printf("  DMA channel %d runs the cycle: %d pad words, REQW %d\n",
-               s_info.dma_channel, s_info.pad_words, s_dma_reqw);
+        printf("  DMA channel %d runs the cycle: %d pad words, REQW %d, "
+               "send to end %u.%u us\n",
+               s_info.dma_channel, s_info.pad_words, s_dma_reqw,
+               (unsigned)(s_info.cycle_ns / 1000u), (unsigned)(s_info.cycle_ns % 1000u / 100u));
     }
     if (s_cfg.dry_run) {
         printf("  dry run: pins not switched, nothing reaches the header\n");

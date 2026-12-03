@@ -12,8 +12,11 @@
  *     -k 300           DShot speed
  *     -r 4000          frames per second
  *     -n 8000          frames to send
- *     -t VALUE         DShot value to send (default 0 = MOTOR_STOP)
+ *     -t VALUE         DShot value to send (default 0 = MOTOR_STOP); the
+ *                      run ends with a tenth of a second of MOTOR_STOP
  *     -c CH            DMA channel (default DSHOT_BIDIR_DMA_CHANNEL)
+ *     -w US            let collect wait this long for a cycle still running
+ *                      (DshotConfig.wait_ns; default 0)
  *     -X               print the first frame read back off the pads
  *     -a SEC           send MOTOR_STOP this long first, so the ESC arms and
  *                      switches to bidirectional before -t (default 2)
@@ -54,10 +57,12 @@ static void sleep_until(int64_t t_ns)
 
 /* Read the frame back off the pads: poll GPLEV while it goes out, then
  * decode one pin from its low pulses (inverted DShot: a bit is a low pulse,
- * long for 1). Polling starts after the send returns, so the first bit may
- * already be under way: then only the last 15 bits are known, and *bits
- * says how many were read. Returns the bits read, or -1. */
-static int readback_frame(int gpio, int64_t bit_ns, uint32_t *lv, int64_t *ts, int n_max, int *nbits)
+ * long for 1). The frame leaves during dshot_send(), so polling starts with
+ * the first bit under way: its pulse is then cut short or already over, and
+ * only the last 15 bits are known. *nbits says how many were read (15 or
+ * 16). Returns the bits read, or -1. */
+static int readback_frame(int gpio, int64_t bit_ns, uint32_t *lv, int64_t *ts, int n_max,
+                          int *npolls, int *nbits)
 {
     int n = 0;
     int64_t t0 = now_ns();
@@ -68,6 +73,8 @@ static int readback_frame(int gpio, int64_t bit_ns, uint32_t *lv, int64_t *ts, i
         n++;
         if (t - t0 > 26 * bit_ns) break;
     }
+    *npolls = n;
+    *nbits  = 0;
     uint32_t mask = 1u << gpio;
     int bits = 0, frame = 0, i = 1;
     if (!(lv[0] & mask)) {                     /* first bit already low */
@@ -86,7 +93,7 @@ static int readback_frame(int gpio, int64_t bit_ns, uint32_t *lv, int64_t *ts, i
         }
     }
     *nbits = bits;
-    return bits == max_bits ? frame : -1;
+    return bits >= 15 ? frame : -1;
 }
 
 int main(int argc, char **argv)
@@ -94,11 +101,11 @@ int main(int argc, char **argv)
     int gpios[DSHOT_MAX_MOTORS] = { 12, 13, 17, 23 };
     int count = 4, kbit = 300, rate = 4000, frames = 8000, value = 0, verbose = 0, pulldown = -1, rawdump = 0;
     double arm_s = 2.0;
-    int dma_ch = 0, show_rb = 0;
+    int dma_ch = 0, show_rb = 0, wait_us = 0;
     char okmap[4][241];
     memset(okmap, 0, sizeof(okmap));
     int opt;
-    while ((opt = getopt(argc, argv, "p:k:r:n:t:vD:R:a:c:X")) != -1) {
+    while ((opt = getopt(argc, argv, "p:k:r:n:t:vD:R:a:c:w:X")) != -1) {
         switch (opt) {
         case 'p': {
             count = 0;
@@ -115,22 +122,28 @@ int main(int argc, char **argv)
         case 'R': rawdump = atoi(optarg); break;
         case 'a': arm_s = atof(optarg); break;
         case 'c': dma_ch = atoi(optarg); break;
+        case 'w': wait_us = atoi(optarg); break;
         case 'X': show_rb = 1; break;
         default:
-            fprintf(stderr, "usage: %s [-p gpios] [-k kbit] [-r rate] [-n frames] [-t value] [-v]\n", argv[0]);
+            fprintf(stderr, "usage: %s [-p gpios] [-k kbit] [-r rate] [-n frames] [-t value] [-w us] [-v]\n", argv[0]);
             return 2;
         }
     }
     if (value < 0 || value > 2047) { fprintf(stderr, "value 0-2047\n"); return 2; }
+    if (wait_us < 0) { fprintf(stderr, "-w takes microseconds\n"); return 2; }
 
     struct sched_param sp = { .sched_priority = 80 };
     if (sched_setscheduler(0, SCHED_FIFO, &sp) < 0) perror("sched_setscheduler");
     mlockall(MCL_CURRENT | MCL_FUTURE);
 
-    DshotConfig cfg = { .kbit = kbit, .bidir = true, .dma_channel = dma_ch };
+    DshotConfig cfg = { .kbit = kbit, .bidir = true, .dma_channel = dma_ch,
+                        .wait_ns = wait_us * 1000 };
     if (dshot_init(gpios, count, &cfg) < 0) return 1;
     DshotInfo info;
     dshot_get_info(&info);
+    if (1000000000LL / rate + wait_us * 1000LL < (int64_t)info.cycle_ns)
+        printf("! %d/s is quicker than the %.1f us cycle: expect skipped frames\n",
+               rate, info.cycle_ns / 1000.0);
 
     if (pulldown >= 0) {
         /* BCM2711 GPIO_PUP_PDN_CNTRL: 2 bits per pin, 10 = down */
@@ -160,10 +173,14 @@ int main(int argc, char **argv)
     int edt[DSHOT_MAX_MOTORS] = { 0 };
     long low_samples[DSHOT_MAX_MOTORS] = { 0 }, all_samples = 0;
     int first_edge_min[DSHOT_MAX_MOTORS], first_edge_max[DSHOT_MAX_MOTORS];
+    int last_edge_max[DSHOT_MAX_MOTORS];
     uint32_t erpm_last[DSHOT_MAX_MOTORS] = { 0 };
-    for (int m = 0; m < count; m++) { first_edge_min[m] = 1 << 30; first_edge_max[m] = -1; }
+    for (int m = 0; m < count; m++) {
+        first_edge_min[m] = 1 << 30; first_edge_max[m] = -1; last_edge_max[m] = -1;
+    }
     int rest_not_high = 0, ta_fail = 0, coll_fail = 0, short_win = 0;
-    int rb_tries = 0, rb_ok = 0, rb_bad = 0;
+    int rb_tries = 0, rb_ok = 0, rb_bad = 0, rb_bad_gap = 0;
+    int64_t rb_gap_max = 0;
     int64_t ta_max = 0, ta_sum = 0, coll_max = 0;
     int ta_n = 0;
     uint16_t want = dshot_frame_bidir((uint16_t)value, false);
@@ -226,6 +243,9 @@ int main(int argc, char **argv)
             if (fe >= 0) {
                 if (fe < first_edge_min[m]) first_edge_min[m] = fe;
                 if (fe > first_edge_max[m]) first_edge_max[m] = fe;
+                int le = fe;
+                for (int i = fe + 1; i < n; i++) if (level[m][i] != level[m][i - 1]) le = i;
+                if (le > last_edge_max[m]) last_edge_max[m] = le;
             }
             DshotTelem t;
             int rc = dshot_telem_decode_samples(level[m], n, sample_ns, bit_ns, &t);
@@ -268,17 +288,24 @@ int main(int argc, char **argv)
         int readback = (f % 50 == 25);
         if (readback) {
             rb_tries++;
-            int nb = 0;
-            int fr = readback_frame(gpios[0], info.bit_ns, rb_lv, rb_ts, READBACK_MAX, &nb);
-            int match = (fr >= 0 && fr == (want & ((1 << nb) - 1)));
+            int nb = 0, nn = 0;
+            int fr = readback_frame(gpios[0], info.bit_ns, rb_lv, rb_ts, READBACK_MAX, &nn, &nb);
+            uint16_t sent = dshot_frame_bidir(vals[0], false);
+            int match = (fr >= 0 && fr == (sent & ((1 << nb) - 1)));
+            int64_t gap = 0;
+            for (int i = 1; i < nn; i++)
+                if (rb_ts[i] - rb_ts[i - 1] > gap) gap = rb_ts[i] - rb_ts[i - 1];
+            if (gap > rb_gap_max) rb_gap_max = gap;
             if (match) rb_ok++;
-            else rb_bad++;
+            else {
+                rb_bad++;
+                if (gap * 2 > (int64_t)info.t1h_ns - (int64_t)info.t0h_ns) rb_bad_gap++;
+            }
             if (!match || (show_rb && rb_tries == 1)) {
                 if ((!match && rb_bad == 1) || (show_rb && rb_tries == 1)) {
                     uint32_t mk = 1u << gpios[0];
-                    int nn = 0; while (nn < READBACK_MAX && rb_ts[nn] - rb_ts[0] < 26 * (int64_t)info.bit_ns) nn++;
-                    printf("  readback of GPIO%d: %d polls over %.1f us, runs (level:ns):", gpios[0], nn,
-                           (rb_ts[nn - 1] - rb_ts[0]) / 1000.0);
+                    printf("  readback of GPIO%d: %d polls over %.1f us, longest gap %.1f us, runs (level:ns):",
+                           gpios[0], nn, (rb_ts[nn - 1] - rb_ts[0]) / 1000.0, gap / 1000.0);
                     int st = 0;
                     for (int i = 1; i <= nn; i++) {
                         if (i == nn || ((rb_lv[i] ^ rb_lv[st]) & mk)) {
@@ -288,29 +315,47 @@ int main(int argc, char **argv)
                     }
                     printf("\n");
                 }
-                if (!match && rb_bad <= 3) printf("  readback frame 0x%04X, want 0x%04X\n", fr & 0xFFFF, want);
+                if (!match && rb_bad <= 3) printf("  readback frame 0x%04X, sent 0x%04X\n", fr & 0xFFFF, sent);
             }
         }
     }
 
     dshot_get_info(&info);
+
+    /* A spinning motor gets a tenth of a second of MOTOR_STOP before the
+     * pins are let go, instead of being left to time out. */
+    if (value > 0) {
+        for (int m = 0; m < count; m++) vals[m] = 0;
+        for (int f = 0; f < rate / 10; f++) {
+            sleep_until(t_next);
+            t_next += period;
+            dshot_bidir_collect(level);
+            dshot_send(vals);
+        }
+    }
+
     printf("\n%d frames at %d/s, value %d (frame 0x%04X)\n", frames, rate, value, want);
-    printf("send: mean %.1f us, max %.1f us (frame %u ns)  | collect max %.1f us\n",
+    printf("send: mean %.1f us, max %.1f us (frame %u ns)  | collect max %.1f us  "
+           "| cycle %.1f us (timed at init)\n",
            ta_sum / 1000.0 / (ta_n > 0 ? ta_n : 1), ta_max / 1000.0,
-           (unsigned)info.frame_ns, coll_max / 1000.0);
+           (unsigned)info.frame_ns, coll_max / 1000.0, info.cycle_ns / 1000.0);
     printf("pins not high between frames: %d   send failures: %d   collect errors: %d   short windows: %d\n",
            rest_not_high, ta_fail, coll_fail, short_win);
-    printf("readback of the inverted frame: %d/%d match\n", rb_ok, rb_tries);
-    printf("counters: sends %u busy_skips %u fifo_err %u stall %u collects %u dropped %u dma_err %u\n",
+    printf("readback of the inverted frame: %d/%d match (%d of the misses had a gap between "
+           "polls long enough to flip a bit; longest gap %.1f us)\n",
+           rb_ok, rb_tries, rb_bad_gap, rb_gap_max / 1000.0);
+    printf("counters: sends %u busy_skips %u fifo_err %u stall %u collects %u dropped %u dma_err %u "
+           "waits %u (longest %.1f us)\n",
            (unsigned)info.sends, (unsigned)info.busy_skips, (unsigned)info.fifo_errors,
            (unsigned)info.stall_recover, (unsigned)info.collects, (unsigned)info.reply_dropped,
-           (unsigned)info.dma_errors);
+           (unsigned)info.dma_errors, (unsigned)info.waits, info.wait_max_ns / 1000.0);
     for (int m = 0; m < count; m++) {
         printf("motor %d (GPIO%d): replies ok %d (EDT %d)  no reply %d  bad %d", m, gpios[m],
                ok[m], edt[m], noreply[m], bad[m]);
         if (first_edge_max[m] >= 0)
-            printf("  first edge %.1f-%.1f us into the window", first_edge_min[m] * sample_ns / 1000.0,
-                   first_edge_max[m] * sample_ns / 1000.0);
+            printf("  first edge %.1f-%.1f us, last edge up to %.1f us into the %.1f us window",
+                   first_edge_min[m] * sample_ns / 1000.0, first_edge_max[m] * sample_ns / 1000.0,
+                   last_edge_max[m] * sample_ns / 1000.0, info.reply_samples * sample_ns / 1000.0);
         if (ok[m] - edt[m] > 0) printf("  last eRPM %u", erpm_last[m]);
         printf("  low samples %.1f %%", all_samples ? 100.0 * low_samples[m] / all_samples : 0.0);
         if (spin_n[m] > 0)

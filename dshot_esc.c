@@ -61,6 +61,7 @@ struct EscProtoCtx {
 
 static bool         s_dry_run = false;
 static bool         s_bidir   = false;
+static int          s_wait_ns = 0;
 static EscProtoCtx *s_active  = NULL;
 
 static const uint16_t s_stop[MAX_MOTORS];
@@ -130,6 +131,11 @@ void esc_proto_set_bidir(bool on)
     s_bidir = on;
 }
 
+void esc_proto_set_wait_us(int us)
+{
+    s_wait_ns = (us > 0) ? us * 1000 : 0;
+}
+
 EscProtoCtx *esc_proto_init(EscProto proto, const int *gpios, int count)
 {
     if (proto < 0 || proto >= ESC_PROTO_COUNT) {
@@ -157,7 +163,7 @@ EscProtoCtx *esc_proto_init(EscProto proto, const int *gpios, int count)
     }
 
     DshotConfig cfg = { .kbit = ctx->proto->kbit, .dry_run = s_dry_run,
-                        .bidir = s_bidir };
+                        .bidir = s_bidir, .wait_ns = s_wait_ns };
     if (dshot_init(ctx->gpios, count, &cfg) < 0) {
         fprintf(stderr, "esc_proto_init: dshot_init failed\n");
         free(ctx);
@@ -302,6 +308,27 @@ unsigned esc_proto_skipped(const EscProtoCtx *ctx)
 int esc_proto_is_bidir(const EscProtoCtx *ctx)
 {
     return (ctx && ctx->bidir) ? 1 : 0;
+}
+
+uint32_t esc_proto_cycle_ns(const EscProtoCtx *ctx)
+{
+    if (!ctx || !ctx->bidir) return 0;
+    DshotInfo info;
+    dshot_get_info(&info);
+    return info.cycle_ns;
+}
+
+void esc_proto_stats(const EscProtoCtx *ctx, EscProtoStats *out)
+{
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!ctx) return;
+    DshotInfo info;
+    dshot_get_info(&info);
+    out->sent        = info.sends;
+    out->skipped     = ctx->skipped;
+    out->waits       = info.waits;
+    out->wait_max_ns = info.wait_max_ns;
 }
 
 int esc_proto_telemetry(const EscProtoCtx *ctx, int motor_idx, EscTelemetry *out)

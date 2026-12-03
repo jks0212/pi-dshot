@@ -41,6 +41,8 @@
  *   -b                     bidirectional DShot: print every motor's eRPM and
  *                          answer rate once a second. Needs the dma-buffer
  *                          module and a free DMA channel (dshot.h)
+ *   -w <us>                bidirectional: wait up to this long for the cycle
+ *                          before instead of skipping the frame (default 0)
  *   -l                     loopback check, then exit: read the pins back while
  *                          test frames go out and decode them by pulse width.
  *                          The frames carry a bad checksum, so an ESC on the
@@ -64,8 +66,6 @@
 #include "dshot_esc.h"
 
 #define MIN_IDLE_NS     20000LL     /* gap an ESC needs between frames */
-/* Bidirectional: the DMA cycle also holds the reply window and its setup. */
-#define BIDIR_CYCLE_EXTRA_NS  (DSHOT_REPLY_WINDOW_NS + 30000LL)
 #define RT_PRIORITY     80
 #define LB_MAX_SAMPLES  65536
 #define LB_TRIES        5
@@ -239,24 +239,26 @@ static void usage(const char *prog)
         "  -d <sec>               stop after this long (default: until Ctrl-C)\n"
         "  -y                     dry run: the SMI runs, the pins are not switched\n"
         "  -b                     bidirectional: print eRPM per motor (needs /dev/dma_buffer)\n"
+        "  -w <us>                bidirectional: wait this long for the cycle before (default 0)\n"
         "  -l                     loopback check (read the pins back), then exit\n",
         prog, DSHOT_GPIO_MIN, DSHOT_GPIO_MAX);
 }
 
 int main(int argc, char **argv)
 {
-    int    kbit = 300, rate_hz = 4000, throttle = 0;
+    int    kbit = 300, rate_hz = 4000, throttle = 0, wait_us = 0;
     int    dry = 0, loopback = 0, bidir = 0;
     double arm_s = 3.0, run_s = 0.0;
 
     int opt;
-    while ((opt = getopt(argc, argv, "s:r:t:a:d:yblh")) != -1) {
+    while ((opt = getopt(argc, argv, "s:r:t:a:d:w:yblh")) != -1) {
         switch (opt) {
             case 's': kbit     = atoi(optarg); break;
             case 'r': rate_hz  = atoi(optarg); break;
             case 't': throttle = atoi(optarg); break;
             case 'a': arm_s    = atof(optarg); break;
             case 'd': run_s    = atof(optarg); break;
+            case 'w': wait_us  = atoi(optarg); break;
             case 'y': dry      = 1; break;
             case 'b': bidir    = 1; break;
             case 'l': loopback = 1; break;
@@ -297,6 +299,10 @@ int main(int argc, char **argv)
         fprintf(stderr, "-l reads the pins, so it cannot go with -y\n");
         return 1;
     }
+    if (wait_us < 0 || (wait_us > 0 && !bidir)) {
+        fprintf(stderr, "-w takes a wait in microseconds and goes with -b\n");
+        return 1;
+    }
 
     signal(SIGINT,  on_signal);
     signal(SIGTERM, on_signal);
@@ -308,6 +314,7 @@ int main(int argc, char **argv)
 
     esc_proto_set_dry_run(dry);
     esc_proto_set_bidir(bidir);
+    esc_proto_set_wait_us(wait_us);
     EscProtoCtx *esc = esc_proto_init(proto, gpios, count);
     if (!esc) return 1;
     printf("%s\n", esc_proto_name(proto));
@@ -321,9 +328,13 @@ int main(int argc, char **argv)
     DshotInfo info;
     dshot_get_info(&info);
     int64_t period_ns = 1000000000LL / rate_hz;
-    int64_t cycle_ns = (int64_t)info.frame_ns + MIN_IDLE_NS;
-    if (bidir) cycle_ns += BIDIR_CYCLE_EXTRA_NS;
-    if (period_ns < cycle_ns) {
+    if (bidir && period_ns + wait_us * 1000LL < (int64_t)info.cycle_ns) {
+        fprintf(stderr, "%d Hz is quicker than a %u ns bidirectional cycle; "
+                "-w can wait out the difference\n", rate_hz, (unsigned)info.cycle_ns);
+        esc_proto_deinit(esc);
+        return 1;
+    }
+    if (!bidir && period_ns < (int64_t)info.frame_ns + MIN_IDLE_NS) {
         fprintf(stderr, "%d Hz leaves no gap after a %u ns frame\n",
                 rate_hz, (unsigned)info.frame_ns);
         esc_proto_deinit(esc);
@@ -336,7 +347,7 @@ int main(int argc, char **argv)
 
     int64_t  t_start = now_ns(), t_next = t_start, t_report = t_start;
     int64_t  ap_min = 0, ap_max = 0, ap_sum = 0, late_max = 0;
-    uint32_t sent = 0, skipped = 0, total = 0;
+    uint32_t sent = 0, skipped = 0, total = 0, prev_waits = 0;
     uint32_t prev_replies[MAX_MOTORS] = { 0 };
 
     while (!s_stop) {
@@ -377,7 +388,11 @@ int main(int argc, char **argv)
                    late_max / 1000.0,
                    (unsigned)info.fifo_errors, (unsigned)info.stall_recover);
             if (bidir) {
-                printf("        eRPM");
+                EscProtoStats st;
+                esc_proto_stats(esc, &st);
+                printf("        waited %u (longest %.1f us)  eRPM",
+                       st.waits - prev_waits, st.wait_max_ns / 1000.0);
+                prev_waits = st.waits;
                 for (int m = 0; m < count; m++) {
                     EscTelemetry t;
                     esc_proto_telemetry(esc, m, &t);
