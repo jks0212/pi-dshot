@@ -329,6 +329,7 @@ void esc_proto_stats(const EscProtoCtx *ctx, EscProtoStats *out)
     out->skipped     = ctx->skipped;
     out->waits       = info.waits;
     out->wait_max_ns = info.wait_max_ns;
+    out->early_turns = info.early_turns;
 }
 
 int esc_proto_telemetry(const EscProtoCtx *ctx, int motor_idx, EscTelemetry *out)

@@ -271,16 +271,31 @@ uses 10.
 ### One cycle
 
 `dshot_send()` (through `esc_proto_apply()`) puts the SMI in write mode,
-writes the frame and all but one of the idle pad words after it into the
-FIFO, starts a chain of DMA control blocks and then the SMI. The frame
-leaves at once; the chain does the rest and the CPU waits for nothing:
+writes the frame into the FIFO, starts a chain of DMA control blocks and
+then the SMI. The frame leaves at once; the chain does the rest and the CPU
+waits for nothing:
 
-1. The last pad word, paced by the SMI's DMA request, which only comes
-   when the FIFO has drained, so this step ends just after the frame.
-2. SMI to read mode: the pins become inputs (pull-ups on) 3.4 µs after the
-   frame, and the reply window goes to memory.
-3. SMI back to write mode and one idle word out, so the SMI drives the line
+1. One idle pad word after the frame, paced by the SMI's DMA request, which
+   only comes once the FIFO is down to REQW (2) words.
+2. A wait while those words go out, so that the SMI ends the transfer itself
+   with the line high: DMA reads of `SMI_CS`, as many as REQW + 1 words take
+   and 1 µs more, at the time one read took at init (99 ns on the Zero 2 W,
+   139 ns on the Pi 4; `DshotInfo.turn_reads`, `read_ps`).
+3. SMI to read mode: the pins become inputs (pull-ups on), and the reply
+   window goes to memory. With the pins pulled down instead, the line on a
+   Pi 4 starts to fall 4.4 µs after the frame at DShot600 and 5.2 µs at
+   DShot300.
+4. SMI back to write mode and one idle word out, so the SMI drives the line
    high until the next frame.
+
+The chain used to turn to read mode right after the last pad word, cutting
+the SMI off while it was still sending. Now and then that took every pin low
+for 1-3 µs, at the turn and again on the way back to write mode: in
+0.2-0.4 % of cycles on a Pi 4 with no ESC attached, and on the Zero 2 W
+below the four ESCs all missed the same 0.2-0.3 % of replies with the motors
+stopped (now 0-1 in 40 000). The wait keeps the last `SMI_CS` it read: if
+the SMI was still sending then, the cycle counts in
+`DshotInfo.early_turns` and the wait grows by a quarter.
 
 The window depends on the speed, since the ESC starts its reply about
 30 µs after the frame at every speed and sends it at 5/4 of the frame rate
@@ -288,10 +303,10 @@ The window depends on the speed, since the ESC starts its reply about
 
 | | Window | Samples | 21 reply bits take | One cycle, send to end: Pi 4 | Zero 2 W |
 |---|---|---|---|---|---|
-| DShot150 | 170 µs | 128 | 112 µs | 288 µs | 287 µs |
-| DShot300 | 105 µs | 160 | 56 µs | 167 µs | 167 µs |
-| DShot600 | 64 µs | 192 | 28 µs | 99 µs | 96 µs |
-| DShot1200 | 52 µs | 256 | 14 µs | 76 µs | 71 µs |
+| DShot150 | 170 µs | 128 | 112 µs | 289 µs | 287 µs |
+| DShot300 | 105 µs | 160 | 56 µs | 169 µs | 168 µs |
+| DShot600 | 64 µs | 192 | 28 µs | 100 µs | 98 µs |
+| DShot1200 | 52 µs | 256 | 14 µs | 77 µs | 72 µs |
 
 `DshotInfo.cycle_ns` gives the cycle as timed at init. Sends closer
 together than that find the chain still running and skip their frame
@@ -316,7 +331,9 @@ bits are filled in per frame (plain DShot too).
 
 Measured on a Zero 2 W at 1 GHz with four Bluejay 0.21 ESCs, propellers
 off; spinning is DShot value 400, about 42 000 eRPM. Times are means over a
-second.
+second. The edges and the answers of stopped motors were measured with the
+wait before the turn, which put the window about 1.3 µs later; the other
+rows just before it was added.
 
 | | DShot300, 4 kHz | DShot600, 4 kHz | DShot600, 8 kHz |
 |---|---|---|---|
@@ -325,8 +342,8 @@ second.
 | `dshot_send()` | 2.4 µs | 2.3 µs | 2.4 µs |
 | Answers, motors stopped | 100 % | 100 % | 100 % |
 | Answers, motors spinning | 100 % | 97 % | 73 % |
-| First edge of the reply, into the window | 27.6–30.9 µs | 26.9–29.6 µs | 26.9–29.6 µs |
-| Last edge of the reply, into the window | up to 81.3 of 107.5 µs | up to 55.1 of 64.5 µs | up to 55.1 of 64.5 µs |
+| First edge of the reply, into the window | 27.6–29.6 µs | 26.2–28.2 µs | 25.9–28.2 µs |
+| Last edge of the reply, into the window | up to 80.0 of 107.5 µs | up to 53.4 of 64.5 µs | up to 53.8 of 64.5 µs |
 
 The edges stayed where they were from a stopped motor up to 81 000 eRPM.
 How often a spinning motor answers depends on its speed: at DShot600 and

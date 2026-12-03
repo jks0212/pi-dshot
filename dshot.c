@@ -50,6 +50,8 @@
 #define OFS_GPIO            0x200000u
 #define OFS_SMI             0x600000u
 #define OFS_DMA             0x007000u
+#define OFS_ST              0x003000u     /* system timer */
+#define ST_CLO              0x04          /* its low word: microseconds */
 #define BUS_PERIPH          0x7E000000u   /* peripherals as the DMA engine sees them */
 #define BUS_SDRAM_UNCACHED  0xC0000000u   /* SDRAM through the uncached alias */
 
@@ -198,7 +200,15 @@ static volatile DmaCb    *s_cb      = NULL;
 static volatile uint32_t *s_regval  = NULL;
 static volatile uint32_t *s_idle_dma = NULL;    /* one idle word the chain writes */
 static volatile uint32_t *s_rxwords = NULL;     /* reply samples */
+static volatile uint32_t *s_turn_cs = NULL;     /* SMI_CS as the wait before the turn last read it */
+static volatile uint32_t *s_stamp   = NULL;     /* system timer, timing reads at init */
 static int                s_dma_reqw = 2;
+static int                s_turn_reads = 0;     /* reads of SMI_CS in the wait before the turn */
+
+#define CB_TURN          1          /* the chain's wait before the turn */
+#define TURN_MARGIN_PS   1000000u   /* waited on top of the words still going out */
+#define TURN_READS_MAX   4096
+#define TIME_READS_N     2048
 static uint32_t  s_tx_len_units = 0;            /* SMI_L for the frame and its pad */
 static int       s_reply_len_units = 0;
 static int       s_reply_words = 0;
@@ -518,16 +528,25 @@ static void s_recover(void)
  * Bidirectional: one cycle
  *
  * dshot_send() itself puts the SMI in write mode with the length of the
- * frame and its idle pad, writes the frame and all but one pad word into the
- * FIFO, starts the DMA chain and then the SMI. The chain:
+ * frame and its idle pad, writes the frame (and the pad words but the last,
+ * if there are more than the one by default) into the FIFO, starts the DMA
+ * chain and then the SMI. The chain:
  *   1    the last pad word, paced by the SMI: the request only comes once
- *        the FIFO has drained below REQW words, so this block ends after
- *        the frame has gone out and only idle pad words are left
- *   2-5  read mode: disable (aborts the rest of the pad, the pins become
- *        inputs), reply length, enable and clear, START
- *   6    reply samples from the FIFO into memory, paced by the SMI
- *   7-11 back to write mode, one idle word out
- * The pad words hold the line high, so cutting them short is harmless.
+ *        the FIFO has drained below REQW words
+ *   2    a wait while those words and the one the SMI is part way through
+ *        go out: reads of SMI_CS, as many as REQW + 1 words take plus a
+ *        margin, at the time a read took at init. The SMI then stops on its
+ *        own, holding the line high.
+ *   3-6  read mode: disable (the pins become inputs), reply length, enable
+ *        and clear, START
+ *   7    reply samples from the FIFO into memory, paced by the SMI
+ *   8-12 back to write mode, one idle word out
+ * Turned to read mode while still sending, the SMI now and then took every
+ * pin low for 1-3 us there, and again when the chain turned it back to write
+ * mode: in 0.2-0.4 % of cycles on a Pi 4, and four Bluejay ESCs on a Zero 2 W
+ * all missed the same 0.2-0.3 % of replies. The wait keeps the SMI_CS it read
+ * last: if the SMI was still sending then, the wait grows for the cycles
+ * after (DshotInfo.early_turns).
  *
  * The chain used to load the frame as well. That put about 15 us between
  * dshot_send() and the frame on the Pi 4 and the Zero 2 W alike, a cycle's
@@ -591,15 +610,17 @@ static void s_dma_build_chain(void)
     int i = 0;
     s_cb_set(i++, reg | DMA_TI_DEST_DREQ | DMA_TI_PERMAP(DREQ_SMI),
              s_bus(s_idle_dma), smi + SMI_D, 4);
+    s_cb_set(i++, reg, smi + SMI_CS, s_bus(s_turn_cs), (uint32_t)s_turn_reads * 4);
     s_cb_set(i++, reg, s_bus(&s_regval[RV_R_DISABLE]), smi + SMI_CS, 4);
     s_cb_set(i++, reg, s_bus(&s_regval[RV_R_LEN]),     smi + SMI_L,  4);
     s_cb_set(i++, reg, s_bus(&s_regval[RV_R_ENABLE]),  smi + SMI_CS, 4);
     s_cb_set(i++, reg, s_bus(&s_regval[RV_R_START]),   smi + SMI_CS, 4);
     s_cb_set(i++, reg | DMA_TI_DEST_INC | DMA_TI_SRC_DREQ | DMA_TI_PERMAP(DREQ_SMI),
              smi + SMI_D, s_bus(s_rxwords), (uint32_t)s_reply_words * 4);
-    /* Back to write mode, and send one idle word so that the SMI holds the
-     * line high until the next frame. Turned back to write without one, the
-     * outputs came up low now and then (2026-11-30, Pi 4). */
+    /* Back to write mode, and send one idle word. The pins go back to the
+     * last sample the SMI sent, the pad's high, but a turn that cut the SMI
+     * off could leave them low until the next frame (seen without the idle
+     * word, 2026-11-30, Pi 4); the idle word ends that within 1-3 us. */
     s_cb_set(i++, reg, s_bus(&s_regval[RV_W_DISABLE]), smi + SMI_CS, 4);
     s_cb_set(i++, reg, s_bus(&s_regval[RV_IDLE_LEN]),  smi + SMI_L,  4);
     s_cb_set(i++, reg, s_bus(&s_regval[RV_W_ENABLE]),  smi + SMI_CS, 4);
@@ -608,8 +629,8 @@ static void s_dma_build_chain(void)
 }
 
 /* Write mode with the length of the frame and its pad, and the FIFO loaded
- * with all of it but the last pad word, which the chain adds once the frame
- * has drained. The SMI is idle here: the chain before has ended. */
+ * with all of it but the last pad word, which the chain adds once the FIFO
+ * is down to REQW words. The SMI is idle here: the chain before has ended. */
 static void s_dma_load(const uint32_t *w)
 {
     s_set_len((int)s_tx_len_units);
@@ -617,6 +638,27 @@ static void s_dma_load(const uint32_t *w)
         s_wr(SMI_D, w[i]);
     for (int i = 1; i < s_info.pad_words; i++)
         s_wr(SMI_D, s_idle_words[0]);
+}
+
+static void s_dma_start(void)
+{
+    s_dma_ch[REG(DMA_CS)]        = DMA_CS_END;            /* clear the last END */
+    s_dma_ch[REG(DMA_CONBLK_AD)] = s_bus(&s_cb[0]);
+    s_dma_ch[REG(DMA_CS)]        = DMA_CS_ACTIVE | DMA_CS_PRIO(8) |
+                                   DMA_CS_PANIC(15) | DMA_CS_WAIT_WR;
+}
+
+/* What the wait before the turn read last, once the chain has ended: if the
+ * SMI was still sending, the turn cut it off. The next cycles wait longer. */
+static void s_check_turn(void)
+{
+    if (!(*s_turn_cs & SMI_CS_ACTIVE)) return;
+    s_info.early_turns++;
+    if (s_turn_reads >= TURN_READS_MAX) return;
+    s_turn_reads += s_turn_reads / 4 + 1;
+    if (s_turn_reads > TURN_READS_MAX) s_turn_reads = TURN_READS_MAX;
+    s_cb[CB_TURN].len = (uint32_t)s_turn_reads * 4;
+    s_info.turn_reads = s_turn_reads;
 }
 
 static int s_dma_send(const uint16_t *frames)
@@ -643,10 +685,7 @@ static int s_dma_send(const uint16_t *frames)
     /* The chain starts before the frame: it waits on the FIFO, so a delay
      * between the two can only hold the frame back, never leave it waiting
      * for its last pad word with the reply due. */
-    s_dma_ch[REG(DMA_CS)]       = DMA_CS_END;            /* clear the last END */
-    s_dma_ch[REG(DMA_CONBLK_AD)] = s_bus(&s_cb[0]);
-    s_dma_ch[REG(DMA_CS)]       = DMA_CS_ACTIVE | DMA_CS_PRIO(8) |
-                                  DMA_CS_PANIC(15) | DMA_CS_WAIT_WR;
+    s_dma_start();
     s_wr(SMI_CS, s_cs_base | SMI_CS_START);
     s_last_start_ns = s_now_ns();
     s_reading = true;
@@ -687,6 +726,7 @@ static int s_dma_take(uint32_t *rx)
         return 0;
     }
     if (cs & DMA_CS_ERROR) s_info.dma_errors++;
+    else                   s_check_turn();
 
     /* Uncached memory: one wide copy is much cheaper than word reads. */
     memcpy(rx, (const void *)s_rxwords, (size_t)s_reply_words * 4);
@@ -812,6 +852,37 @@ static int s_dma_collect_edges(DshotReplyEdges *e)
     return n;
 }
 
+/* How long the DMA takes to read SMI_CS and store it, as the wait before
+ * the turn does, on the system timer over TIME_READS_N reads. The shortest
+ * of a few runs stands: other traffic on the bus only slows reads down,
+ * which makes the wait longer, never shorter. */
+static int s_dma_time_reads(void)
+{
+    const uint32_t reg = DMA_TI_WAIT_RESP | DMA_TI_NO_WIDE;
+    const uint32_t clo = BUS_PERIPH + OFS_ST + ST_CLO;
+    s_cb_set(0, reg, clo, s_bus(&s_stamp[0]), 4);
+    s_cb_set(1, reg, BUS_PERIPH + OFS_SMI + SMI_CS, s_bus(s_turn_cs), TIME_READS_N * 4);
+    s_cb_set(2, reg, clo, s_bus(&s_stamp[1]), 4);
+
+    uint32_t best_us = 0;
+    for (int k = 0; k < 5; k++) {
+        s_stamp[0] = s_stamp[1] = 0;
+        s_dma_start();
+        int64_t t0 = s_now_ns();
+        while (s_dma_active() && s_now_ns() - t0 < 2000000LL)
+            ;
+        if (s_dma_active() || (s_dma_ch[REG(DMA_CS)] & DMA_CS_ERROR)) {
+            s_dma_reset();
+            continue;
+        }
+        uint32_t us = s_stamp[1] - s_stamp[0];
+        if (us > 0 && us < 1000000u && (best_us == 0 || us < best_us)) best_us = us;
+    }
+    if (best_us == 0) return -1;
+    s_info.read_ps = (uint32_t)((uint64_t)best_us * 1000000u / TIME_READS_N);
+    return 0;
+}
+
 /* Map the DMA registers and the uncached buffer, check the channel is idle,
  * and set the SMI to raise DMA requests. */
 static int s_dma_setup(void)
@@ -860,12 +931,27 @@ static int s_dma_setup(void)
     s_cb       = (volatile DmaCb *)base;                      /* 32-byte aligned */
     s_regval   = (volatile uint32_t *)(base + 0x400);
     s_idle_dma = (volatile uint32_t *)(base + 0x800);
+    s_turn_cs  = (volatile uint32_t *)(base + 0x840);
+    s_stamp    = (volatile uint32_t *)(base + 0x880);
     s_rxwords  = (volatile uint32_t *)(base + 0x1000);
 
     *s_idle_dma = s_idle_words[0];
 
     s_dma[REG(DMA_ENABLE)] |= 1u << ch;
     s_dma_reset();
+    if (s_dma_time_reads() < 0) {
+        fprintf(stderr, "dshot: DMA channel %d did not run\n", ch);
+        return -1;
+    }
+    /* Once the chain has added the last pad word, the FIFO holds REQW words
+     * and the SMI has just begun one more: on a Pi 4 the SMI went on sending
+     * for REQW + 1 words and at most 0.3 us longer, at REQW 1-4 and every
+     * speed. */
+    uint64_t word_ps = (uint64_t)s_info.samples_per_word * s_info.sample_ps;
+    uint64_t need_ps = (uint64_t)(s_dma_reqw + 1) * word_ps + TURN_MARGIN_PS;
+    s_turn_reads = (int)((need_ps + s_info.read_ps - 1) / s_info.read_ps);
+    if (s_turn_reads > TURN_READS_MAX) s_turn_reads = TURN_READS_MAX;
+    s_info.turn_reads = s_turn_reads;
     s_dma_build_chain();
 
     uint32_t dmc = SMI_DMC_DMAEN |
@@ -881,7 +967,8 @@ static int s_dma_setup(void)
 
 /* Time a few cycles, from the send until the chain has ended, while the
  * pins are not yet the SMI's: nothing reaches the ESC. The shortest stands
- * for the cycle; the others were held up by whatever ran meanwhile. */
+ * for the cycle; the others were held up by whatever ran meanwhile. A turn
+ * that came early makes the wait grow, and the timing starts over. */
 static void s_dma_time_cycle(void)
 {
     uint16_t frames[DSHOT_MAX_MOTORS];
@@ -889,7 +976,7 @@ static void s_dma_time_cycle(void)
         frames[m] = s_dshot_frame(0);
 
     int64_t best = 0;
-    for (int k = 0; k < 5; k++) {
+    for (int k = 0, timed = 0; k < 30 && timed < 5; k++) {
         int64_t t0 = s_now_ns();
         if (s_dma_send(frames) < 0) continue;
         int64_t t = t0;
@@ -899,7 +986,16 @@ static void s_dma_time_cycle(void)
             ended = !s_dma_active();
         }
         s_reading = false;
-        if (ended && (best == 0 || t - t0 < best)) best = t - t0;
+        if (!ended) continue;
+        uint32_t early = s_info.early_turns;
+        s_check_turn();
+        if (s_info.early_turns != early) {
+            best  = 0;
+            timed = 0;
+            continue;
+        }
+        timed++;
+        if (best == 0 || t - t0 < best) best = t - t0;
     }
     s_info.cycle_ns = (uint32_t)best;
     s_info.sends    = 0;
@@ -1448,11 +1544,12 @@ int dshot_init(const int *gpios, int count, const DshotConfig *cfg)
             ;
 
         {
-            /* Pad words and the write request threshold decide how soon
-             * after the frame the chain turns the pins around. The
-             * environment can override them while tuning. */
+            /* The chain waits for the pad and the words still in the FIFO
+             * to go out before it turns the pins around, so more pad words
+             * or a higher write request threshold only put the turn later.
+             * The environment can override them while tuning. */
             const char *e;
-            s_info.pad_words = 4;
+            s_info.pad_words = 1;
             if ((e = getenv("DSHOT_DMA_PAD")))  s_info.pad_words = atoi(e);
             if ((e = getenv("DSHOT_DMA_REQW"))) s_dma_reqw = atoi(e);
             if (s_info.pad_words < 1 ||
@@ -1466,7 +1563,8 @@ int dshot_init(const int *gpios, int count, const DshotConfig *cfg)
         }
         s_dma_time_cycle();
         if (s_info.cycle_ns == 0) {
-            fprintf(stderr, "dshot: the DMA cycle never ended\n");
+            fprintf(stderr, "dshot: the DMA cycle never ended, or the SMI was still "
+                    "sending at every turn (%u early turns)\n", (unsigned)s_info.early_turns);
             return s_fail();
         }
     }
@@ -1501,9 +1599,12 @@ int dshot_init(const int *gpios, int count, const DshotConfig *cfg)
                (unsigned)(s_info.reply_sample_ps / 1000), (unsigned)(s_info.reply_sample_ps % 1000),
                (unsigned)((uint64_t)s_info.reply_samples * s_info.reply_sample_ps / 1000000u),
                s_info.reply_setup, s_info.reply_strobe, s_info.reply_hold);
-        printf("  DMA channel %d runs the cycle: %d pad words, REQW %d, "
-               "send to end %u.%u us\n",
-               s_info.dma_channel, s_info.pad_words, s_dma_reqw,
+        uint64_t turn_ns = (uint64_t)s_info.turn_reads * s_info.read_ps / 1000u;
+        printf("  DMA channel %d runs the cycle: %d pad word%s, REQW %d, "
+               "turn after %d reads of %u ns (%u.%u us), send to end %u.%u us\n",
+               s_info.dma_channel, s_info.pad_words, (s_info.pad_words == 1) ? "" : "s",
+               s_dma_reqw, s_info.turn_reads, (unsigned)((s_info.read_ps + 500u) / 1000u),
+               (unsigned)(turn_ns / 1000u), (unsigned)(turn_ns % 1000u / 100u),
                (unsigned)(s_info.cycle_ns / 1000u), (unsigned)(s_info.cycle_ns % 1000u / 100u));
     }
     if (s_cfg.dry_run) {
@@ -1560,8 +1661,9 @@ void dshot_dump(void)
            (unsigned)s_cm[REG(CM_SMICTL)], !!(s_cm[REG(CM_SMICTL)] & CM_BUSY),
            (unsigned)s_cm[REG(CM_SMIDIV)],
            (unsigned)((s_cm[REG(CM_SMIDIV)] >> 12) & 0xFu));
-    printf("sends=%u busy_skips=%u fifo_errors=%u stall_recover=%u\n",
+    printf("sends=%u busy_skips=%u fifo_errors=%u stall_recover=%u early_turns=%u\n",
            (unsigned)s_info.sends, (unsigned)s_info.busy_skips,
-           (unsigned)s_info.fifo_errors, (unsigned)s_info.stall_recover);
+           (unsigned)s_info.fifo_errors, (unsigned)s_info.stall_recover,
+           (unsigned)s_info.early_turns);
     printf("------------------------\n");
 }

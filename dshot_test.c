@@ -390,8 +390,8 @@ int main(int argc, char **argv)
             if (bidir) {
                 EscProtoStats st;
                 esc_proto_stats(esc, &st);
-                printf("        waited %u (longest %.1f us)  eRPM",
-                       st.waits - prev_waits, st.wait_max_ns / 1000.0);
+                printf("        waited %u (longest %.1f us)  early turns %u  eRPM",
+                       st.waits - prev_waits, st.wait_max_ns / 1000.0, (unsigned)st.early_turns);
                 prev_waits = st.waits;
                 for (int m = 0; m < count; m++) {
                     EscTelemetry t;

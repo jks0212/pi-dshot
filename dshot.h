@@ -163,6 +163,11 @@ typedef struct {
     uint32_t reply_sample_ps;
     int      dma_channel;
     int      pad_words;         /* idle words after the frame */
+    /* The chain waits for the frame and its pad to have gone out before it
+     * turns the pins into inputs: turn_reads DMA reads of an SMI register,
+     * each read_ps long as timed at init. turn_reads grows with early_turns. */
+    int      turn_reads;
+    uint32_t read_ps;
     /* One cycle as timed at init, from the call to dshot_send() until the
      * DMA chain has ended (frame, reply window, back to write mode). Sends
      * closer together than this find the last cycle still running. */
@@ -177,6 +182,7 @@ typedef struct {
     uint32_t dma_errors;        /* DMA channel flagged an error */
     uint32_t waits;             /* collects that waited for the cycle to end (wait_ns) */
     uint32_t wait_max_ns;       /* the longest of those waits */
+    uint32_t early_turns;       /* pins turned around with the SMI still sending */
 } DshotInfo;
 
 /*

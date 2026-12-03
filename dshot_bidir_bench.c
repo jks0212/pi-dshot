@@ -345,10 +345,11 @@ int main(int argc, char **argv)
            "polls long enough to flip a bit; longest gap %.1f us)\n",
            rb_ok, rb_tries, rb_bad_gap, rb_gap_max / 1000.0);
     printf("counters: sends %u busy_skips %u fifo_err %u stall %u collects %u dropped %u dma_err %u "
-           "waits %u (longest %.1f us)\n",
+           "waits %u (longest %.1f us) early_turns %u (turn after %d reads)\n",
            (unsigned)info.sends, (unsigned)info.busy_skips, (unsigned)info.fifo_errors,
            (unsigned)info.stall_recover, (unsigned)info.collects, (unsigned)info.reply_dropped,
-           (unsigned)info.dma_errors, (unsigned)info.waits, info.wait_max_ns / 1000.0);
+           (unsigned)info.dma_errors, (unsigned)info.waits, info.wait_max_ns / 1000.0,
+           (unsigned)info.early_turns, info.turn_reads);
     for (int m = 0; m < count; m++) {
         printf("motor %d (GPIO%d): replies ok %d (EDT %d)  no reply %d  bad %d", m, gpios[m],
                ok[m], edt[m], noreply[m], bad[m]);

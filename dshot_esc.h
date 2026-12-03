@@ -145,6 +145,8 @@ typedef struct {
     uint32_t skipped;        /* frames skipped, the one before still running */
     uint32_t waits;          /* bidirectional: sends that waited for the cycle before */
     uint32_t wait_max_ns;    /* the longest of those waits */
+    uint32_t early_turns;    /* bidirectional: cycles that turned the pins around
+                                with the SMI still sending (DshotInfo.early_turns) */
 } EscProtoStats;
 
 /* Counters since init. Same thread as apply/arm/stop. */
