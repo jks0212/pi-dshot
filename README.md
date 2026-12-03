@@ -331,9 +331,9 @@ bits are filled in per frame (plain DShot too).
 
 Measured on a Zero 2 W at 1 GHz with four Bluejay 0.21 ESCs, propellers
 off; spinning is DShot value 400, about 42 000 eRPM. Times are means over a
-second. The edges and the answers of stopped motors were measured with the
-wait before the turn, which put the window about 1.3 µs later; the other
-rows just before it was added.
+second. The edges and the answers were measured with the wait before the
+turn, which put the window about 1.3 µs later (spinning motors answered as
+often as before it); the times just before it was added.
 
 | | DShot300, 4 kHz | DShot600, 4 kHz | DShot600, 8 kHz |
 |---|---|---|---|
@@ -342,7 +342,7 @@ rows just before it was added.
 | `dshot_send()` | 2.4 µs | 2.3 µs | 2.4 µs |
 | Answers, motors stopped | 100 % | 100 % | 100 % |
 | Answers, motors spinning | 100 % | 97 % | 73 % |
-| First edge of the reply, into the window | 27.6–29.6 µs | 26.2–28.2 µs | 25.9–28.2 µs |
+| First edge of the reply, into the window | 27.6–29.6 µs | 25.9–28.2 µs | 25.9–28.2 µs |
 | Last edge of the reply, into the window | up to 80.0 of 107.5 µs | up to 53.4 of 64.5 µs | up to 53.8 of 64.5 µs |
 
 The edges stayed where they were from a stopped motor up to 81 000 eRPM.
@@ -351,6 +351,14 @@ How often a spinning motor answers depends on its speed: at DShot600 and
 (81 000 eRPM). At 8 kHz with `wait_ns` 20 µs no frame was skipped in
 80 000, stopped or spinning. On the Pi 4 (600 MHz, no cpufreq) with no ESC
 the send takes 4.4 µs and a whole apply 6.7 µs at DShot600.
+
+Load elsewhere on the board stretches the cycle, and at 8 kHz DShot600 has
+only 27 µs to spare. With the flight program on the board above, sends up
+to 134 µs apart sometimes still found the 98 µs cycle running while a shell
+loop kept starting processes; with one other core writing memory flat out
+(`dd if=/dev/zero of=/dev/null bs=4M`), a third to a half of the frames
+waited and up to 0.5 % were skipped (`wait_ns` 20 µs). The chain before the
+wait was added did much the same.
 
 A Zero 2 W whose kernel has no cpufreq driver runs at `arm_freq_min`, 600 MHz
 unless it is set higher (the board above has `arm_freq_min=1000`).
