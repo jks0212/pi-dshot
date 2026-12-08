@@ -563,6 +563,40 @@ static inline bool s_dma_active(void)
     return (s_dma_ch[REG(DMA_CS)] & DMA_CS_ACTIVE) != 0;
 }
 
+/* /dev/dma_buffer is Normal non-cacheable memory to the CPU, which keeps no
+ * order between it and the DMA registers. With nothing before a start, the
+ * channel ran a control block as it was before the CPU's last store to it:
+ * in 0.08-0.19 % of starts on a Zero 2 W with just that one store before,
+ * and in up to 97 % on a Pi 4 under memory load with 64 stores before. With
+ * nothing after the chain was seen to have ended, a Pi 4 under load read a
+ * word the DMA had just stored as it was before, in 0.9 % of reads
+ * (2026-12-08). These are the barriers of Linux's writel() and readl(). */
+static inline void s_dma_wmb(void)
+{
+#if defined(__aarch64__)
+    __asm__ volatile("dmb oshst" ::: "memory");
+#elif defined(__ARM_ARCH) && __ARM_ARCH >= 7
+    __asm__ volatile("dsb st" ::: "memory");
+#elif defined(__arm__)
+    __asm__ volatile("mcr p15, 0, %0, c7, c10, 4" :: "r"(0) : "memory");
+#else
+    __sync_synchronize();
+#endif
+}
+
+static inline void s_dma_rmb(void)
+{
+#if defined(__aarch64__)
+    __asm__ volatile("dmb oshld" ::: "memory");
+#elif defined(__ARM_ARCH) && __ARM_ARCH >= 7
+    __asm__ volatile("dsb sy" ::: "memory");
+#elif defined(__arm__)
+    __asm__ volatile("mcr p15, 0, %0, c7, c10, 4" :: "r"(0) : "memory");
+#else
+    __sync_synchronize();
+#endif
+}
+
 static void s_dma_reset(void)
 {
     if (!s_dma_ch) return;
@@ -642,6 +676,7 @@ static void s_dma_load(const uint32_t *w)
 
 static void s_dma_start(void)
 {
+    s_dma_wmb();
     s_dma_ch[REG(DMA_CS)]        = DMA_CS_END;            /* clear the last END */
     s_dma_ch[REG(DMA_CONBLK_AD)] = s_bus(&s_cb[0]);
     s_dma_ch[REG(DMA_CS)]        = DMA_CS_ACTIVE | DMA_CS_PRIO(8) |
@@ -725,6 +760,7 @@ static int s_dma_take(uint32_t *rx)
         s_reading = false;
         return 0;
     }
+    s_dma_rmb();
     if (cs & DMA_CS_ERROR) s_info.dma_errors++;
     else                   s_check_turn();
 
@@ -875,6 +911,7 @@ static int s_dma_time_reads(void)
             s_dma_reset();
             continue;
         }
+        s_dma_rmb();
         uint32_t us = s_stamp[1] - s_stamp[0];
         if (us > 0 && us < 1000000u && (best_us == 0 || us < best_us)) best_us = us;
     }
@@ -987,6 +1024,7 @@ static void s_dma_time_cycle(void)
         }
         s_reading = false;
         if (!ended) continue;
+        s_dma_rmb();
         uint32_t early = s_info.early_turns;
         s_check_turn();
         if (s_info.early_turns != early) {

@@ -260,6 +260,14 @@ are fixed on both sides (`DSHOT_DMABUF_SIZE`, `DSHOT_DMA_BUF_BYTES` here;
 `DMA_BUF_SIZE`, `DMA_BUF_RESERVED_TAIL` in pi-lib): changing one means
 changing the other.
 
+The CPU sees this memory as Normal non-cacheable and keeps no order between
+it and the DMA registers. So a barrier goes before each start (`dmb oshst`
+on arm64, as in Linux's `writel()`), and another after the chain is seen to
+have ended (`dmb oshld`, as in `readl()`; on 32-bit ARM, the DSBs those use
+there). Without them, a Zero 2 W ran a control block as it was before the
+CPU's last store to it in 0.08-0.19 % of starts. A Pi 4 under memory load
+read words the DMA had just stored as they were before in 0.9 % of reads.
+
 ### The DMA channel
 
 Channel 10 lies inside the kernel's pool (`brcm,dma-channel-mask`) on the
