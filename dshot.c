@@ -704,6 +704,11 @@ static int s_dma_send(const uint16_t *frames)
             s_info.busy_skips++;
             return -2;
         }
+        /* Read again after the clock: a preemption since the read above
+         * cannot make a chain that has since ended look stuck. */
+        cs = s_dma_ch[REG(DMA_CS)];
+    }
+    if (cs & DMA_CS_ACTIVE) {
         /* A chain that never ends: stop it and start over. */
         s_info.stall_recover++;
         s_dma_reset();
@@ -754,6 +759,9 @@ static int s_dma_take(uint32_t *rx)
     uint32_t cs = s_dma_wait();
     if (cs & DMA_CS_ACTIVE) {
         if (s_now_ns() - s_last_start_ns <= s_stall_ns + s_read_stall_ns) return -2;
+        cs = s_dma_ch[REG(DMA_CS)];             /* after the clock, as in s_dma_send */
+    }
+    if (cs & DMA_CS_ACTIVE) {
         s_info.stall_recover++;
         s_info.reply_dropped++;
         s_dma_reset();
