@@ -1032,6 +1032,10 @@ static void s_dma_time_cycle(void)
         }
         s_reading = false;
         if (!ended) continue;
+        /* Timed after the read that saw the end: the clock read before it
+         * would let a preemption in between cut the run short, and the
+         * shortest run stands. */
+        t = s_now_ns();
         s_dma_rmb();
         uint32_t early = s_info.early_turns;
         s_check_turn();
