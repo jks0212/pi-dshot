@@ -279,8 +279,8 @@ read words the DMA had just stored as they were before in 0.9 % of reads.
 Channel 10 lies inside the kernel's pool (`brcm,dma-channel-mask`) on the
 Pi 4 and the Zero 2 W but past the channels the kernel hands out there, and
 away from pi-lib's PWM (5) and SPI0 (8, 9). Init refuses a channel that is
-already running. Pick another with `DshotConfig.dma_channel` if a board
-uses 10.
+running or holds a control block, and leaves it as it was. Pick another
+with `DshotConfig.dma_channel` if a board uses 10.
 
 ### One cycle
 

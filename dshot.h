@@ -97,7 +97,8 @@ typedef struct {
      * samples over its reply window (the table at DSHOT_REPLY_MAX). */
     int  reply_sample_ns;
     /* Bidirectional only. Legacy DMA channel 1-14; 0 = DSHOT_BIDIR_DMA_CHANNEL.
-     * Init refuses a channel that is already running. */
+     * Init refuses a channel that is already running, and leaves it as it
+     * was. */
     int  dma_channel;
     /* Bidirectional only. How long dshot_bidir_collect*() may wait for a
      * cycle that has not ended yet before it gives up and returns -2. For a

@@ -948,14 +948,17 @@ static int s_dma_setup(void)
     s_dma = s_map(fd, s_info.periph_base + OFS_DMA);
     close(fd);
     if (!s_dma) { fprintf(stderr, "dshot: mmap of the DMA registers failed\n"); return -1; }
-    s_dma_ch = s_dma + REG(ch * 0x100);
 
-    uint32_t cs = s_dma_ch[REG(DMA_CS)];
-    if ((cs & DMA_CS_ACTIVE) || s_dma_ch[REG(DMA_CONBLK_AD)] != 0) {
+    /* The channel becomes ours, and the teardown's to reset, only once it
+     * is seen idle: a refusal leaves another user's transfer running. */
+    volatile uint32_t *regs = s_dma + REG(ch * 0x100);
+    uint32_t cs = regs[REG(DMA_CS)];
+    if ((cs & DMA_CS_ACTIVE) || regs[REG(DMA_CONBLK_AD)] != 0) {
         fprintf(stderr, "dshot: DMA channel %d is in use (CS=0x%08X CONBLK=0x%08X)\n",
-                ch, (unsigned)cs, (unsigned)s_dma_ch[REG(DMA_CONBLK_AD)]);
+                ch, (unsigned)cs, (unsigned)regs[REG(DMA_CONBLK_AD)]);
         return -1;
     }
+    s_dma_ch = regs;
 
     fd = open(DMABUF_DEV, O_RDWR | O_SYNC);
     if (fd < 0) { perror("dshot: open(" DMABUF_DEV ")"); return -1; }
