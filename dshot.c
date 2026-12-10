@@ -28,9 +28,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <dirent.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/ioctl.h>
 #include "dshot.h"
@@ -153,9 +155,12 @@
 #define SELFTEST_TRIES          50
 #define SELFTEST_POLL_GAP_NS    20000LL
 #define KERNEL_SMI_DRIVER       "/sys/bus/platform/drivers/smi-bcm2835"
+#define SMI_LOCK_PATH           "/run/pi-smi.lock"   /* other SMI libraries take it too */
+#define IN_USE_WATCH_NS         50000000LL
 #define PLLD_RATE_PATH          "/sys/kernel/debug/clk/plld_per/clk_rate"
 
 static bool     s_initialized = false;
+static int      s_lock_fd     = -1;
 static int      s_count       = 0;
 static int      s_gpios[DSHOT_MAX_MOTORS];
 static uint32_t s_pin_bit[DSHOT_MAX_MOTORS];   /* bit within one SMI sample */
@@ -1296,6 +1301,90 @@ static bool s_kernel_smi_bound(void)
     return bound;
 }
 
+/* The name of process pid, or "". */
+static void s_comm(long pid, char *out, size_t size)
+{
+    out[0] = '\0';
+    if (pid <= 0) return;
+    char path[32];
+    snprintf(path, sizeof(path), "/proc/%ld/comm", pid);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    ssize_t n = read(fd, out, size - 1);
+    close(fd);
+    out[n > 0 ? n : 0] = '\0';
+    char *nl = strchr(out, '\n');
+    if (nl) *nl = '\0';
+}
+
+/* One program at a time: an exclusive flock on SMI_LOCK_PATH, which the
+ * kernel drops when the program ends, killed or not. Not passed on to a
+ * program it runs. The file holds the PID, for the message of the next. */
+static int s_lock(void)
+{
+    int fd = open(SMI_LOCK_PATH, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (fd < 0) {
+        fprintf(stderr, "dshot_init: open(%s): %s\n", SMI_LOCK_PATH, strerror(errno));
+        return -1;
+    }
+    if (flock(fd, LOCK_EX | LOCK_NB) < 0) {
+        int err = errno;
+        char text[16] = { 0 };
+        ssize_t n = pread(fd, text, sizeof(text) - 1, 0);
+        close(fd);
+        if (err != EWOULDBLOCK) {
+            fprintf(stderr, "dshot_init: flock(%s): %s\n", SMI_LOCK_PATH, strerror(err));
+            return -1;
+        }
+        long pid = n > 0 ? atol(text) : 0;
+        char comm[32], holder[64] = "another program";
+        s_comm(pid, comm, sizeof(comm));
+        if (pid > 0 && comm[0])
+            snprintf(holder, sizeof(holder), "PID %ld (%s)", pid, comm);
+        else if (pid > 0)
+            snprintf(holder, sizeof(holder), "PID %ld", pid);
+        fprintf(stderr, "dshot_init: %s drives the SMI (it holds %s): stop it first\n",
+                holder, SMI_LOCK_PATH);
+        return -1;
+    }
+    char text[24];
+    int len = snprintf(text, sizeof(text), "%ld\n", (long)getpid());
+    if (ftruncate(fd, 0) < 0 || pwrite(fd, text, (size_t)len, 0) != len)
+        fprintf(stderr, "dshot_init: writing the PID to %s: %s\n", SMI_LOCK_PATH,
+                strerror(errno));
+    s_lock_fd = fd;
+    return 0;
+}
+
+static void s_unlock(void)
+{
+    if (s_lock_fd < 0) return;
+    close(s_lock_fd);
+    s_lock_fd = -1;
+}
+
+/* For a program that drives the SMI without taking the lock. One that was
+ * killed leaves the SMI enabled and its clock running, but still. One that
+ * is running starts and ends transfers, or moves words through the FIFO. An
+ * SMI found enabled is watched for 50 ms first. Only reads registers. */
+static bool s_smi_running(void)
+{
+    uint32_t cs0 = s_rd(SMI_CS);
+    uint32_t fd0 = s_rd(SMI_FD) & SMI_FD_FCNT_MASK;
+    if (!(cs0 & SMI_CS_ENABLE) && !(s_cm[REG(CM_SMICTL)] & CM_ENAB))
+        return false;
+
+    const uint32_t watch = SMI_CS_ACTIVE | SMI_CS_ENABLE | SMI_CS_WRITE;
+    int64_t t0 = s_now_ns();
+    for (;;) {
+        int64_t  t  = s_now_ns();
+        uint32_t cs = s_rd(SMI_CS);
+        uint32_t fd = s_rd(SMI_FD) & SMI_FD_FCNT_MASK;
+        if (((cs ^ cs0) & watch) || fd != fd0) return true;
+        if (t - t0 >= IN_USE_WATCH_NS) return false;
+    }
+}
+
 /* Program clock, timing and FIFO mode for this many samples per bit and
  * measure the FIFO. Returns 0, 1 when a frame does not fit the FIFO, -1.
  *
@@ -1448,6 +1537,7 @@ static void s_teardown(void)
     if (s_cm)
         s_clock_stop();
     s_unmap();
+    s_unlock();
 }
 
 static int s_fail(void)
@@ -1545,7 +1635,16 @@ int dshot_init(const int *gpios, int count, const DshotConfig *cfg)
                 "(%s); remove dtoverlay=smi\n", KERNEL_SMI_DRIVER);
         return -1;
     }
-    if (s_map_all(s_info.periph_base) < 0) return -1;
+    if (s_lock() < 0) return -1;
+    if (s_map_all(s_info.periph_base) < 0) return s_fail();
+    if (s_smi_running()) {
+        /* Not s_fail(): its teardown would stop the other program's SMI. */
+        fprintf(stderr, "dshot_init: the SMI is running transfers: another "
+                "program is using it\n");
+        s_unmap();
+        s_unlock();
+        return -1;
+    }
     s_info.plld_hz = s_plld_hz();
 
     /* The pins idle low as plain outputs until the SMI is known to work. */

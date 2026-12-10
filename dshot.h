@@ -186,17 +186,24 @@ typedef struct {
 } DshotInfo;
 
 /*
- * Map the registers, set up the SMI clock and timing, measure the FIFO,
- * self-test an all-low frame, then switch the pins to the SMI function
- * (unless dry_run). gpios[] are GPIO 8-25, count 1-DSHOT_MAX_MOTORS.
- * Returns 0 / -1 with the reason on stderr. The pins only become SMI outputs
- * once every check has passed; a failure leaves them untouched or as plain
- * outputs driven low.
+ * Take the lock file /run/pi-smi.lock, map the registers, set up the SMI
+ * clock and timing, measure the FIFO, self-test an all-low frame, then switch
+ * the pins to the SMI function (unless dry_run). gpios[] are GPIO 8-25,
+ * count 1-DSHOT_MAX_MOTORS. Returns 0 / -1 with the reason on stderr. The
+ * pins only become SMI outputs once every check has passed; a failure leaves
+ * them untouched or as plain outputs driven low.
+ *
+ * The lock (flock; other SMI libraries may take the same file) is held until
+ * dshot_exit() or the program's end, killed or not. Another program's init
+ * fails meanwhile, naming the holder's PID, even while it sends nothing. A
+ * program that drives the SMI without the lock is caught only while it
+ * sends: an SMI found enabled is watched for 50 ms first. Either refusal
+ * writes no register.
  */
 int  dshot_init(const int *gpios, int count, const DshotConfig *cfg);
 
 /* Wait for the frame in flight, return the pins to plain outputs driven low,
- * then stop the SMI and its clock. */
+ * stop the SMI and its clock, then let go of the lock. */
 void dshot_exit(void);
 
 /*

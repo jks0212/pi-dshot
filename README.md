@@ -153,6 +153,12 @@ lower layer, which takes one array of DShot values per frame.
   than one frame time that never happens.
 - **One context, one sending thread.** Only one `esc_proto_init()` context
   may exist at a time, and the sends have no lock.
+- **One program.** Init holds `/run/pi-smi.lock` (flock) until exit or the
+  program ends, also by a crash or a kill. Another program's init fails
+  meanwhile and names the holder's PID, even while the holder sends
+  nothing. A program the holder starts does not inherit the lock. Another
+  SMI library that takes the same file is kept out, and keeps this one out,
+  the same way.
 - **Which calls suit a real-time thread.** `esc_proto_apply()`,
   `esc_proto_arm()` and `esc_proto_stop()` make no syscalls.
   `esc_proto_init()` and `esc_proto_deinit()` do, and `deinit` sleeps, so
@@ -593,6 +599,10 @@ passes, and only then switches the pins to the SMI function:
 
 - the SoC is BCM2835/2836/2837/2711 (the peripheral base is read from the
   device tree) and the kernel SMI driver does not own the block;
+- no other program has the SMI: none holds `/run/pi-smi.lock`, which init
+  then takes, and an SMI found enabled shows no transfers for 50 ms, as one
+  driven by a program without the lock would. Until then init writes no
+  register, so a refusal leaves the other program running;
 - the SMI clock starts and the settings are accepted;
 - the FIFO depth is measured and a frame fits;
 - a frame loaded without `START` stays in the FIFO;
